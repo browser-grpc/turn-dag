@@ -21,7 +21,7 @@ USAGE:
   turn-dag-node serve-udp [--addr 127.0.0.1:3478] [--relay-ip IP] [--user USER --pass PASS] [--rest-secret HEX --ticket ID] [--total-quota N]
   turn-dag-node serve-tls --cert CERT.pem --key KEY.pem [--tun turndag0] [--ip 10.99.0.1] [--port 5349] [--user USER --pass PASS]
   turn-dag-node serve-tcp [--tun turndag1] [--ip 10.99.1.1] [--port 3478] [--user USER --pass PASS] [--rest-secret HEX --ticket ID] [--allow-peer IP]
-  turn-dag-node serve-grpc [--tun turndag1] [--ip 10.99.1.1] [--host-ip 10.99.1.2] [--turn-port 3478] [--grpc-port 50051] [--descriptor-out FILE] [--event-log DIR] [--event-branch BRANCH] [--user USER --pass PASS]
+  turn-dag-node serve-grpc [--tun turndag1] [--ip 10.99.1.1] [--host-ip 10.99.1.2] [--turn-port 3478] [--grpc-port 50051] [--descriptor-out FILE] [--event-log DIR] [--event-branch BRANCH] [--checkpoint-seed-file FILE] [--checkpoint-out FILE] [--user USER --pass PASS]
   turn-dag-node keygen [--out FILE] [--backup FILE]
   turn-dag-node backup --seed-file FILE [--out FILE]
   turn-dag-node recover --backup FILE [--seed-file FILE]
@@ -609,6 +609,9 @@ fn serve_grpc(args: &[String]) -> i32 {
     let mut descriptor_out: Option<String> = None;
     let mut event_log = "turndag-event-log".to_string();
     let mut event_branch = grpc_dc::eventbus_git::EVENT_LOG_BRANCH.to_string();
+    let mut checkpoint_seed_file: Option<String> = None;
+    let mut checkpoint_out: Option<String> = None;
+    let mut checkpoint_interval_secs: u64 = 5;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -620,6 +623,11 @@ fn serve_grpc(args: &[String]) -> i32 {
             "--descriptor-out" => descriptor_out = it.next().cloned(),
             "--event-log" => event_log = it.next().cloned().unwrap_or_default(),
             "--event-branch" => event_branch = it.next().cloned().unwrap_or_default(),
+            "--checkpoint-seed-file" => checkpoint_seed_file = it.next().cloned(),
+            "--checkpoint-out" => checkpoint_out = it.next().cloned(),
+            "--checkpoint-interval-secs" => {
+                checkpoint_interval_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5)
+            }
             "--user" => user = it.next().cloned(),
             "--pass" => pass = it.next().cloned(),
             "--rest-secret" => rest_secret = it.next().cloned(),
@@ -664,6 +672,57 @@ fn serve_grpc(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // Branch-head checkpoint signer: a dedicated operator wallet,
+    // persisted via --checkpoint-seed-file so the pinned signer
+    // address survives restarts. Without a file it is ephemeral.
+    let checkpoint_seed = match &checkpoint_seed_file {
+        Some(path) => match read_seed_file(path) {
+            Ok(seed) => seed,
+            Err(e) => {
+                eprintln!("checkpoint seed: {e}");
+                return 1;
+            }
+        },
+        None => {
+            let mut seed = [0u8; 32];
+            if getrandom::fill(&mut seed).is_err() {
+                eprintln!("checkpoint seed: OS entropy unavailable");
+                return 1;
+            }
+            seed
+        }
+    };
+    let checkpoint_signer = std::sync::Arc::new(
+        match turn_dag_wallet::HotWallet::generate(&checkpoint_seed) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("checkpoint signer: {e:?}");
+                return 1;
+            }
+        },
+    );
+    println!(
+        "checkpoint signer={} branch={event_branch}",
+        hex(&checkpoint_signer.address().0)
+    );
+    if let Some(out_path) = checkpoint_out.clone() {
+        let broker_for_checkpoint = event_broker.clone();
+        let signer_for_checkpoint = checkpoint_signer.clone();
+        std::thread::spawn(move || loop {
+            match broker_for_checkpoint.signed_checkpoint(&signer_for_checkpoint) {
+                Ok(bytes) => {
+                    let tmp = format!("{out_path}.tmp");
+                    if std::fs::write(&tmp, &bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp, &out_path);
+                    }
+                }
+                Err(e) => eprintln!("checkpoint write failed: {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(
+                checkpoint_interval_secs.max(1),
+            ));
+        });
+    }
     let event_stats = event_broker.stats();
     println!(
         "eventbus: git repo={event_log} branch={event_branch} replayed_seq={}",
@@ -873,11 +932,12 @@ fn flow(cmd: &str) -> i32 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(2_000);
+    let alice_id = hex(&alice_wallet.address().0);
     match issue_relay_pass(
         &node.ledger,
         b"demo-secret".to_vec(),
         receipt.entry_hash,
-        "alice",
+        &alice_id,
         client,
         peer,
         now,

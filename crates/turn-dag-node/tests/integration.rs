@@ -61,10 +61,18 @@ fn node_relay_pass_consumes_burn_exactly_once() {
     let r2 = node.burn(e2, &bob).unwrap();
     let client = ip("203.0.113.10");
     let peer = ip("203.0.113.20");
+    // A different wallet cannot redeem Alice's burn, and the
+    // failed attempt must not consume it.
+    let mallory = wallet(77);
+    let mismatch = node.relay_pass(&r1, &mallory, client, peer, 2_000);
+    assert!(
+        format!("{mismatch:?}").contains("BurnOwnerMismatch"),
+        "{mismatch:?}"
+    );
+    assert!(!node.ledger.is_redeemed(&r1.entry_hash));
     let c1 = node.relay_pass(&r1, &alice, client, peer, 2_000).unwrap();
     assert_eq!(c1.expires_at, 2_120);
     // Replay against the same node: rejected, no second credential.
-    let mallory = wallet(77);
     let again = node.relay_pass(&r1, &mallory, client, peer, 2_000);
     assert!(
         format!("{again:?}").contains("BurnAlreadyRedeemed"),
@@ -122,7 +130,7 @@ fn relay_pass_requires_origin_burn_receipt() {
         &node.ledger,
         b"issuer-secret".to_vec(),
         receipt.entry_hash,
-        "alice",
+        &turn_dag_node::hex(&alice.address().0),
         client,
         ip("203.0.113.20"),
         1_100,
@@ -285,7 +293,7 @@ fn burn_gate_end_to_end_cli_ticket_to_wire() {
         &node.ledger,
         secret.clone(),
         burn_h,
-        "gate-user",
+        &turn_dag_node::hex(&owner.address().0),
         "203.0.113.5".parse().unwrap(),
         "8.8.8.8".parse().unwrap(),
         2_000,

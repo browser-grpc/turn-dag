@@ -5,6 +5,7 @@
 // verified by the Rust broker before it appends to git.
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { sha3_256 } from '@noble/hashes/sha3.js';
 import { encode as cborEncode, decode as cborDecode } from 'cbor-x';
 import { TagValue } from '/grpc-vendor/src/events_pb.js';
 
@@ -23,6 +24,59 @@ function tagsToPb(tags) {
     offset += part.length;
   }
   return out;
+}
+
+function bytesEqual(a, b) {
+  return a.length === b.length && a.every((value, i) => value === b[i]);
+}
+
+function toHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/// Fully verify a received EventBus event: publisher identity,
+/// both ML-DSA signatures, certificate validity at the broker's
+/// event timestamp, hash binding, and signed tag equality. This
+/// intentionally mirrors the Rust broker check so subscribers do
+/// not have to trust the broker for authorship or payload integrity.
+export function verifySignedEvent(event) {
+  const envelope = cborDecode(event.payload);
+  const cert = cborDecode(envelope.cert_core);
+  const core = cborDecode(envelope.event_core);
+  if (cert.v !== 1 || core.v !== 1) throw new Error('unsupported signed event version');
+
+  const walletAddress = sha3_256(cert.wallet_pubkey).slice(0, 20);
+  if (!bytesEqual(walletAddress, cert.wallet_addr)) {
+    throw new Error('wallet address does not match wallet pubkey');
+  }
+  const walletAddressHex = toHex(walletAddress);
+  if (event.publisherId !== walletAddressHex) {
+    throw new Error('publisher is not the signing wallet');
+  }
+  const eventTime = Number(event.timestampUnixMs || Date.now());
+  const issued = Number(cert.issued_at_ms);
+  const expires = Number(cert.expires_at_ms);
+  if (issued > eventTime + 300000 || expires <= eventTime || expires > issued + 24 * 60 * 60 * 1000) {
+    throw new Error('ephemeral certificate expired or validity window invalid');
+  }
+  if (!ml_dsa65.verify(envelope.cert_sig, envelope.cert_core, cert.wallet_pubkey)) {
+    throw new Error('ephemeral certificate signature invalid');
+  }
+  if (!bytesEqual(sha256(envelope.cert_core), core.cert_sha256)) {
+    throw new Error('event is not bound to this ephemeral certificate');
+  }
+  if (!ml_dsa65.verify(envelope.event_sig, envelope.event_core, cert.ephemeral_pubkey)) {
+    throw new Error('event signature invalid');
+  }
+  if (!bytesEqual(tagsToPb(event.tags || []), core.tags_pb)) {
+    throw new Error('signed tags do not match event tags');
+  }
+  return {
+    payload: core.payload,
+    clientSeq: Number(core.client_seq),
+    walletAddress: walletAddressHex,
+    verified: true,
+  };
 }
 
 export function createEphemeralSigner(wallet, lifetimeMs = 3600000) {
@@ -77,5 +131,34 @@ export function decodeSignedEventPayload(bytes) {
     payload: core.payload,
     clientSeq: Number(core.client_seq),
     walletAddress: [...cert.wallet_addr].map((b) => b.toString(16).padStart(2, '0')).join(''),
+  };
+}
+
+/// Verify an operator-signed branch-head checkpoint. The pinned
+/// signer address is the trust anchor; the checkpoint then pins
+/// the exact branch head and sequence a replay must reach.
+export function verifyBranchCheckpoint(bytes, expectedSignerHex) {
+  const envelope = cborDecode(bytes);
+  const core = cborDecode(envelope.core);
+  if (core.v !== 1) throw new Error('unsupported checkpoint version');
+  const signerAddress = sha3_256(core.signer_pubkey).slice(0, 20);
+  if (!bytesEqual(signerAddress, core.signer)) {
+    throw new Error('checkpoint signer address does not match pubkey');
+  }
+  const signerHex = toHex(signerAddress);
+  if (expectedSignerHex && signerHex !== expectedSignerHex.toLowerCase()) {
+    throw new Error('checkpoint signer is not the pinned signer');
+  }
+  if (!ml_dsa65.verify(envelope.signature, envelope.core, core.signer_pubkey)) {
+    throw new Error('checkpoint signature invalid');
+  }
+  return {
+    branch: core.branch,
+    head: core.head,
+    lastSeq: Number(core.last_seq),
+    eventCount: Number(core.event_count),
+    issuedAtMs: Number(core.issued_at_ms),
+    signer: signerHex,
+    verified: true,
   };
 }

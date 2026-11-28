@@ -214,6 +214,13 @@ pub fn solve_turn_pow(challenge: &TurnPowChallenge) -> TurnPowSolution {
 /// a local/unconfirmed view is rejected.
 pub trait BurnConfirmation {
     fn is_burn_confirmed(&self, burn_id: &[u8; 32]) -> bool;
+
+    /// Account/wallet identifier that owns this burn, when the
+    /// checker can attribute it. When it returns Some, issuance
+    /// requires the redeem request's user_id to match exactly.
+    fn burn_owner(&self, _burn_id: &[u8; 32]) -> Option<String> {
+        None
+    }
 }
 
 /// Always-unconfirmed checker (safe default).
@@ -271,6 +278,7 @@ pub enum RedeemError {
     BadPow,
     UnconfirmedBurn,
     BurnAlreadyRedeemed,
+    BurnOwnerMismatch,
     DeniedPeerIp,
     TcpRelayDenied,
     UserQuotaExceeded,
@@ -445,6 +453,11 @@ impl<'a> TurnIssuer<'a> {
         if self.spent_burns.contains(&req.burn_id) {
             return err(409, RedeemError::BurnAlreadyRedeemed);
         }
+        if let Some(owner) = self.checker.burn_owner(&req.burn_id) {
+            if owner != req.user_id {
+                return err(403, RedeemError::BurnOwnerMismatch);
+            }
+        }
         // Quotas: 1 ticket normally, 2 if both peers symmetric NAT.
         let tickets: usize = if req.both_symmetric_nat { 2 } else { 1 };
         let user_active = self
@@ -475,6 +488,7 @@ impl<'a> TurnIssuer<'a> {
             h.update(b"turn-ticket-v1");
             h.update(&self.secret);
             h.update(req.burn_id);
+            h.update(req.user_id.as_bytes());
             h.update(self.counter.to_be_bytes());
             h.update((i as u64).to_be_bytes());
             let digest: [u8; 32] = h.finalize().into();
@@ -893,6 +907,28 @@ mod tests {
             issuer.handle_post_redeem(&sym, 1_000).body.unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn burn_owner_mismatch_is_rejected() {
+        struct Owned;
+        impl BurnConfirmation for Owned {
+            fn is_burn_confirmed(&self, _burn_id: &[u8; 32]) -> bool {
+                true
+            }
+            fn burn_owner(&self, _burn_id: &[u8; 32]) -> Option<String> {
+                Some("alice".to_string())
+            }
+        }
+        let checker = Owned;
+        let mut issuer = TurnIssuer::new(b"issuer-secret".to_vec(), fast_policy(), &checker);
+        let req = redeem_req(&mut issuer, "mallory", 1_000);
+        let resp = issuer.handle_post_redeem(&req, 1_000);
+        assert_eq!(resp.status, 403);
+        assert_eq!(resp.body, Err(RedeemError::BurnOwnerMismatch));
+        assert_eq!(issuer.active_allocations(), 0);
+        let req = redeem_req(&mut issuer, "alice", 1_000);
+        assert!(issuer.handle_post_redeem(&req, 1_000).body.is_ok());
     }
 
     #[test]

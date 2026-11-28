@@ -7,7 +7,7 @@ import { EchoRequest } from '/grpc-vendor/examples/echo_pb.js';
 import { EchoClient } from '/grpc-vendor/examples/echo_grpc_dc.js';
 import { EventBusClient, publishEvent, subscribeEvents, tagString } from '/grpc-vendor/src/eventbus.js';
 import { registerPasskey, unlockWalletWithPasskey, deriveKeysFromSeed, hexToBytes } from './wallet.js';
-import { createEphemeralSigner, signEventEnvelope, decodeSignedEventPayload } from './signed-pubsub.js';
+import { createEphemeralSigner, signEventEnvelope, verifyBranchCheckpoint, verifySignedEvent } from './signed-pubsub.js';
 import { Tag } from '/grpc-vendor/src/events_pb.js';
 
 async function pairType(pc) {
@@ -50,15 +50,18 @@ async function signedPublish(session, tags, payload) {
   );
 }
 function unwrapEvent(event) {
-  const decoded = decodeSignedEventPayload(event.payload);
+  const decoded = verifySignedEvent(event);
   return {
     payload: new TextDecoder().decode(decoded.payload),
     seq: Number(event.seq),
     clientSeq: decoded.clientSeq,
     walletAddress: decoded.walletAddress,
+    verified: decoded.verified,
   };
 }
 
+window.__verifyBranchCheckpoint = (bytes, expectedSignerHex) =>
+  verifyBranchCheckpoint(Uint8Array.from(bytes), expectedSignerHex);
 window.__grpcUseDemoWallet = (seedHex) => {
   signingWallet = deriveKeysFromSeed(hexToBytes(seedHex));
   signingWallet.seedSource = 'demo-seed-test-only';

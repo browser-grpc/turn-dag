@@ -103,10 +103,19 @@ impl Node {
         peer_ip: std::net::IpAddr,
         now: u64,
     ) -> Result<turn_dag_turn::TurnCredential, String> {
+        if !self.ledger.verify_receipt(receipt) {
+            return Err("invalid burn receipt".to_string());
+        }
         if self.ledger.is_redeemed(&receipt.entry_hash) {
             return Err(format!(
                 "{:?}",
                 turn_dag_turn::RedeemError::BurnAlreadyRedeemed
+            ));
+        }
+        if self.ledger.burn_owner(&receipt.entry_hash) != Some(user.address()) {
+            return Err(format!(
+                "{:?}",
+                turn_dag_turn::RedeemError::BurnOwnerMismatch
             ));
         }
         // Bond-priced concurrent-session quota: 1 free, +1 per
@@ -161,6 +170,10 @@ pub struct LedgerBurnConfirmation<'a>(pub &'a Ledger);
 impl BurnConfirmation for LedgerBurnConfirmation<'_> {
     fn is_burn_confirmed(&self, burn_id: &[u8; 32]) -> bool {
         self.0.is_burned(burn_id)
+    }
+
+    fn burn_owner(&self, burn_id: &[u8; 32]) -> Option<String> {
+        self.0.burn_owner(burn_id).map(|addr| hex(&addr.0))
     }
 }
 

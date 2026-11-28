@@ -471,6 +471,36 @@ impl GitEventBusBroker {
         }))
     }
 
+    /// Sign the current branch head and sequence position.
+    /// Publish the returned CBOR through a trusted channel
+    /// (descriptor, DNS, HTTPS file): a subscriber that walks
+    /// the branch to this head detects rewritten history, and a
+    /// broker showing a different branch cannot also satisfy a
+    /// trusted checkpoint for a later sequence.
+    pub fn signed_checkpoint(&self, signer: &HotWallet) -> Result<Vec<u8>, String> {
+        let mut state = self.state.lock().unwrap();
+        let history = import_events(&self.repo, &self.branch, &[], 0, 0)?;
+        if let Some(max_seq) = history.iter().map(|event| event.seq).max() {
+            state.seq = state.seq.max(max_seq);
+        }
+        let head = git_branch_head(&self.repo, &self.branch).unwrap_or_else(|| "0".repeat(40));
+        let core = cbor(&CheckpointCore {
+            v: 1,
+            branch: self.branch.clone(),
+            head,
+            last_seq: state.seq,
+            event_count: history.len() as u64,
+            issued_at_ms: signed_now_ms().max(0) as u64,
+            signer: serde_bytes::ByteArray::from(signer.address().0),
+            signer_pubkey: serde_bytes::ByteBuf::from(signer.public_key().to_vec()),
+        });
+        let signature = signer.sign(&core);
+        Ok(cbor(&CheckpointEnvelope {
+            core: serde_bytes::ByteBuf::from(core),
+            signature: serde_bytes::ByteBuf::from(signature),
+        }))
+    }
+
     pub fn stats(&self) -> GitEventBusStats {
         let state = self.state.lock().unwrap();
         GitEventBusStats {
@@ -507,6 +537,94 @@ impl GitEventBusBroker {
             ],
         )
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckpointCore {
+    v: u8,
+    branch: String,
+    head: String,
+    last_seq: u64,
+    event_count: u64,
+    issued_at_ms: u64,
+    signer: serde_bytes::ByteArray<20>,
+    signer_pubkey: serde_bytes::ByteBuf,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckpointEnvelope {
+    core: serde_bytes::ByteBuf,
+    signature: serde_bytes::ByteBuf,
+}
+
+/// A verified signed branch-head checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchCheckpoint {
+    pub branch: String,
+    pub head: String,
+    pub last_seq: u64,
+    pub event_count: u64,
+    pub issued_at_ms: u64,
+    pub signer: PqAddress,
+    pub signer_pubkey: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+fn git_branch_head(repo: &std::path::Path, branch: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            repo.to_str()?,
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Verify a checkpoint produced by `signed_checkpoint`. When
+/// `expected_signer` is supplied it must match the core signer;
+/// this is the trust anchor a subscriber should pin out of band.
+pub fn verify_branch_checkpoint(
+    bytes: &[u8],
+    expected_signer: Option<PqAddress>,
+) -> Result<BranchCheckpoint, String> {
+    let envelope: CheckpointEnvelope =
+        ciborium::from_reader(bytes).map_err(|e| format!("checkpoint CBOR: {e}"))?;
+    let core: CheckpointCore = ciborium::from_reader(envelope.core.as_slice())
+        .map_err(|e| format!("checkpoint core CBOR: {e}"))?;
+    if core.v != 1 {
+        return Err("unsupported checkpoint version".to_string());
+    }
+    let signer = PqAddress(core.signer.into_array());
+    if PqAddress::from_pubkey(core.signer_pubkey.as_slice()) != signer {
+        return Err("checkpoint signer address does not match pubkey".to_string());
+    }
+    if expected_signer.is_some_and(|expected| expected != signer) {
+        return Err("checkpoint signer is not the pinned signer".to_string());
+    }
+    if !HotWallet::verify(
+        core.signer_pubkey.as_slice(),
+        envelope.core.as_slice(),
+        envelope.signature.as_slice(),
+    ) {
+        return Err("checkpoint signature invalid".to_string());
+    }
+    Ok(BranchCheckpoint {
+        branch: core.branch,
+        head: core.head,
+        last_seq: core.last_seq,
+        event_count: core.event_count,
+        issued_at_ms: core.issued_at_ms,
+        signer,
+        signer_pubkey: core.signer_pubkey.into_vec(),
+        signature: envelope.signature.into_vec(),
+    })
 }
 
 struct GitSubscribeStream {
@@ -678,6 +796,45 @@ mod tests {
 
         drop(stream);
         assert_eq!(reopened.stats().subscribers, 0);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn signed_checkpoint_pins_branch_head_and_sequence() {
+        let repo = temp_repo("checkpoint");
+        let broker = GitEventBusBroker::open(&repo).unwrap();
+        let operator = HotWallet::generate(&[96u8; 32]).unwrap();
+        let empty = broker.signed_checkpoint(&operator).unwrap();
+        let checked = verify_branch_checkpoint(&empty, Some(operator.address())).unwrap();
+        assert_eq!(checked.last_seq, 0);
+        assert_eq!(checked.event_count, 0);
+        assert_eq!(checked.head, "0".repeat(40));
+
+        let wallet = HotWallet::generate(&[97u8; 32]).unwrap();
+        let ephemeral = HotWallet::generate(&[98u8; 32]).unwrap();
+        let tags = vec![tag_string(Tag::Topic, "orders")];
+        broker
+            .publish_event(
+                tags.clone(),
+                signed_payload(&wallet, &ephemeral, 1, &tags, b"o1"),
+                &publisher(&wallet),
+            )
+            .unwrap();
+        let checkpoint = broker.signed_checkpoint(&operator).unwrap();
+        let checked = verify_branch_checkpoint(&checkpoint, Some(operator.address())).unwrap();
+        assert_eq!(checked.branch, EVENT_LOG_BRANCH);
+        assert_eq!(checked.last_seq, 1);
+        assert_eq!(checked.event_count, 1);
+        assert_ne!(checked.head, "0".repeat(40));
+
+        // Wrong pinned signer and tampered bytes both fail.
+        let other = HotWallet::generate(&[99u8; 32]).unwrap();
+        assert!(verify_branch_checkpoint(&checkpoint, Some(other.address())).is_err());
+        let mut tampered = checkpoint;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(verify_branch_checkpoint(&tampered, Some(operator.address())).is_err());
+
         std::fs::remove_dir_all(&repo).unwrap();
     }
 

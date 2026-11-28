@@ -1261,8 +1261,8 @@ try {
           );
           const passkeySignedOk = signedPubSub?.live?.map((e) => e.payload).join(',') === 'o1,o2'
             && signedPubSub?.replayed?.map((e) => e.payload).join(',') === 'o1,o2,o3'
-            && signedPubSub?.live?.every((e) => e.walletAddress === signed.addressHex)
-            && signedPubSub?.replayed?.every((e) => e.walletAddress === signed.addressHex);
+            && signedPubSub?.live?.every((e) => e.walletAddress === signed.addressHex && e.verified === true)
+            && signedPubSub?.replayed?.every((e) => e.walletAddress === signed.addressHex && e.verified === true);
           record('grpc:passkey-signed-pubsub-over-turn-tcp', passkeySignedOk ? 'PASS' : 'FAIL',
             `ephemeral events certified by PRF wallet ${signed.addressHex}, seqs=${signedPubSub?.seqs?.join(',')}`);
         }
@@ -1518,7 +1518,7 @@ try {
           return { seqs, received };
         };
         const expectEvents = (events, payloads, seqs) => events.length === payloads.length
-          && events.every((event, i) => event.payload === payloads[i] && event.seq === seqs[i]);
+          && events.every((event, i) => event.payload === payloads[i] && event.seq === seqs[i] && event.verified === true);
 
         let crossDetail = '';
         try {
@@ -1674,6 +1674,25 @@ try {
                   : `WebKit cross-instance replay unsupported here: ${JSON.stringify({ wrReplayed, wrAfter, wrSeqs }).slice(0, 220)}`);
               await close(crPage, 'wk-replay-subscriber');
               await close(wkPage, 'wk-replay-publisher-2');
+              if (process.env.CHECKPOINT_FILE) {
+                let checkpoint = null;
+                for (let attempt = 0; attempt < 40; attempt++) {
+                  const bytes = Array.from(fs.readFileSync(process.env.CHECKPOINT_FILE));
+                  checkpoint = await crPage.evaluate(
+                    ({ bytes, signer }) => window.__verifyBranchCheckpoint(bytes, signer),
+                    { bytes, signer: process.env.CHECKPOINT_SIGNER },
+                  );
+                  if (checkpoint.lastSeq >= wrSeqs[2]) break;
+                  await crPage.waitForTimeout(250);
+                }
+                const checkpointOk = checkpoint?.verified === true
+                  && checkpoint.branch === 'grpc-dc-events'
+                  && /^[0-9a-f]{40}$/.test(checkpoint.head)
+                  && checkpoint.lastSeq >= wrSeqs[2]
+                  && checkpoint.signer === process.env.CHECKPOINT_SIGNER;
+                record('grpc:branch-checkpoint-verified', checkpointOk ? 'PASS' : 'FAIL',
+                  `browser verified signed branch head=${checkpoint?.head?.slice(0, 12)} lastSeq=${checkpoint?.lastSeq}`);
+              }
             } catch (e) {
               record('grpc:webkit-cross-instance-replay-over-turn-tcp', 'SKIP', `WebKit cross-instance replay failed here: ${String(e).slice(0, 220)}`);
             }

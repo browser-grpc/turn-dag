@@ -396,8 +396,8 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   Suite: `tcp:dedicated-upstream-only`, `*:turn-tcp-gather`,
   `grpc:{firefox,chromium,webkit}-echo-over-turn-tcp`
   (all pass, selected pair `relay/host`).
-- Suite total is now 66 passed / 3 skipped (Firefox + WebKit
-  turns and fresh-context); cargo runs 154 tests including the
+- Suite total is now 68 passed / 3 skipped (Firefox + WebKit
+  turns and fresh-context); cargo runs 156 tests including the
   vendored crates' unit tests (path deps under the workspace
   root are auto-members; their sources carry crate-level lint
   allowances since upstream's clippy baseline differs).
@@ -424,6 +424,24 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   and resumes sequence assignment from the branch tip. Tag filters
   retain grpcdc containment semantics; subscriber queues retain
   the upstream bounded drop-oldest policy for live delivery.
+  Browser subscribers independently verify the full signed
+  envelope (wallet-derived cert, event signature, tag binding,
+  and publisher address) before exposing the payload.
+- `serve-grpc` can publish signed branch-head checkpoints with
+  `--checkpoint-seed-file`, `--checkpoint-out`, and
+  `--checkpoint-interval-secs`. A checkpoint pins branch, Git head,
+  event count, and last global sequence under a dedicated
+  operator ML-DSA key. Browser verification requires the pinned
+  signer address published in the process log, so a subscriber can
+  detect a broker history that does not reach the trusted head.
+- Relay-pass issuance is owner-bound. `BurnConfirmation` may report
+  the ledger burn owner; the issuer rejects any redeem whose
+  `user_id` differs (`BurnOwnerMismatch`) and includes `user_id` in
+  ticket derivation. `Node::relay_pass` additionally verifies the
+  supplied origin-signed receipt and that the requesting wallet
+  owns its burn before consuming it. After issuance the TURN
+  username/password remain a short-lived bearer credential, as in
+  standard TURN; ticket theft is bounded by expiry/session quotas.
 - `serve-grpc` options: `--event-log DIR` (default
   `turndag-event-log`; mount/persist this directory in production)
   and `--event-branch BRANCH`.

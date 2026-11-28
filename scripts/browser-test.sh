@@ -48,13 +48,18 @@ if [ -c /dev/net/tun ] && command -v openssl >/dev/null 2>&1; then
 fi
 GRPC_PID=""
 if [ -c /dev/net/tun ]; then
+  openssl rand -hex 32 > /tmp/checkpoint-seed.hex
   ./target/debug/turn-dag-node serve-grpc --descriptor-out /tmp/grpc-descriptor.json \
+    --checkpoint-seed-file /tmp/checkpoint-seed.hex --checkpoint-out /tmp/grpc-checkpoint.cbor --checkpoint-interval-secs 1 \
     --user browser-test-user --pass browser-test-secret >/tmp/grpc-server.log 2>&1 &
   GRPC_PID=$!
   sleep 2
   if kill -0 "$GRPC_PID" 2>/dev/null && ip addr add 10.99.1.2/24 dev turndag1 2>/dev/null && ip link set turndag1 up 2>/dev/null && [ -f /tmp/grpc-descriptor.json ]; then
     export TURN_TCP_URL="turn:10.99.1.1:3478?transport=tcp"
     export GRPC_DESCRIPTOR_FILE=/tmp/grpc-descriptor.json
+    export CHECKPOINT_FILE=/tmp/grpc-checkpoint.cbor
+    CHECKPOINT_SIGNER="$(grep -o 'checkpoint signer=[0-9a-f]*' /tmp/grpc-server.log | tail -1 | cut -d= -f2)"
+    export CHECKPOINT_SIGNER
     echo "grpc: embedded grpc-dc server via TURN/TCP (tun turndag1, dedicated upstream 10.99.1.2:50051)"
   else
     echo "grpc: serve-grpc/TUN setup failed; TURN/TCP + gRPC sub-tests will SKIP"

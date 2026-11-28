@@ -468,6 +468,14 @@ impl Ledger {
         1 + self.bond_balance(owner)
     }
 
+    /// Owner that burned the element recorded by `entry_hash`, if any.
+    pub fn burn_owner(&self, entry_hash: &[u8; 32]) -> Option<PqAddress> {
+        self.entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Burn && &entry.hash == entry_hash)
+            .and_then(|entry| entry.from)
+    }
+
     /// True iff `hash` is a burn entry in this ledger (relay-pass gate).
     pub fn is_burned(&self, entry_hash: &[u8; 32]) -> bool {
         self.entries
