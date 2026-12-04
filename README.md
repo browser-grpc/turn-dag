@@ -27,6 +27,8 @@ docker run --rm turn-dag ci
 
 CI should only checkout, `docker build`, and `docker run`. Build, test, tool, run, and CI logic lives in `Dockerfile` + `scripts/`.
 
+Fleet (one node per host): see [deploy/README.md](/media/jdavis/DGX10_03/data/repo/devenv/turn-dag/deploy/README.md) — Compose + systemd unit, persisted event-log/checkpoint/descriptor/seed volumes, `onboard.sh` (seed/origin/bond), and pinned-image `rollout.sh`.
+
 ## Status
 
 Implemented in Rust (workspace of 6 crates, no longer spec-only):

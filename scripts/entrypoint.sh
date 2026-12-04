@@ -8,5 +8,6 @@ case "$cmd" in
   ci) cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace ;;
   tool) exec /bin/bash ;;
   run) exec turn-dag-node demo ;;
+  fleet-serve) exec fleet-serve.sh ;;
   *) exec turn-dag-node "$@" ;;
 esac

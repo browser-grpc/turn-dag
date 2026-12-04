@@ -445,6 +445,24 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
 - `serve-grpc` options: `--event-log DIR` (default
   `turndag-event-log`; mount/persist this directory in production)
   and `--event-branch BRANCH`.
+- **Tier-1 fleet packaging** (`deploy/`): per-host `compose.yaml`
+  (host network, NET_ADMIN + `/dev/net/tun`, `restart: "no"` under
+  the `turn-dag-node.service` systemd oneshot) runs `fleet-serve`
+  (new `scripts/fleet-serve.sh` + entrypoint case; run image gains
+  `iproute2`) with bind-mounted `state/` volumes for the git
+  event-log, checkpoint seed (0600) + `checkpoint.cbor`, descriptor,
+  and node seed (0600). `deploy/onboard.sh` is idempotent (seeds via
+  `keygen`, `.env` 0600, never overwrites) and covers seed/origin
+  (checkpoint signer pin from first log)/bond
+  (`TURNDAG_RATE_BOND_ELEMENTS`, quota `1 + bonded`, ledger-level).
+  `deploy/rollout.sh` pins `TURNDAG_IMAGE` (tag or `@sha256:`
+  digest; previous pin in `.env.bak` for rollback), pulls or
+  builds, recreates, and waits for descriptor + checkpoint.
+  Smoke-verified locally: onboard → rollout → restart keeps the
+  same checkpoint signer (`4dc8738a…`) with healthy status.
+  Follow-ups: ticket-registry persistence, checkpoint history,
+  element-ledger persistence, registry-published digest images,
+  multi-host control plane.
 - Browser coverage does this over TURN/TCP only: tag-filtered live
   delivery (`o1`, noise on another topic, `o2`) and a fresh
   subscription replaying `o1,o2` from git before receiving live

@@ -1,0 +1,18 @@
+[Unit]
+Description=turn-dag node (TURN/TCP + embedded grpc-dc, git-branch pub/sub)
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/turn-dag/deploy
+# Onboard once first: deploy/onboard.sh (creates state/ + .env).
+ExecStart=/usr/bin/docker compose up -d --no-build
+ExecStop=/usr/bin/docker compose down
+ExecReload=/usr/bin/docker compose up -d --no-build --force-recreate
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

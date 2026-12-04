@@ -46,8 +46,13 @@ ENTRYPOINT ["/bin/bash"]
 
 # ---------- run (node binary; arg dispatch in scripts/entrypoint.sh) ----------
 FROM base AS run
+# iproute2: fleet-serve.sh configures the TUN host address in-container.
+RUN apt-get update && apt-get install -y --no-install-recommends iproute2 \
+    && rm -rf /var/lib/apt/lists/*
 RUN cargo build --release -p turn-dag-node \
-    && cp target/release/turn-dag-node /usr/local/bin/turn-dag-node
+    && cp target/release/turn-dag-node /usr/local/bin/turn-dag-node \
+    && cp scripts/fleet-serve.sh /usr/local/bin/fleet-serve.sh \
+    && chmod +x /usr/local/bin/fleet-serve.sh
 ENTRYPOINT ["./scripts/entrypoint.sh"]
 CMD ["run"]
 

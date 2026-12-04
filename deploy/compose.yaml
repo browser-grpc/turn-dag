@@ -1,0 +1,45 @@
+# Per-host fleet unit: one turn-dag node per host.
+# Browsers reach ONLY the embedded grpc-dc server, only over TURN/TCP
+# (dedicated-upstream mode in serve-grpc). All durable state is in
+# bind mounts under ./state so a host rebuild keeps the same node:
+#   state/event-log/    git-branch pub/sub log (persistent ledger)
+#   state/checkpoints/  checkpoint signer seed (0600) + checkpoint.cbor
+#   state/descriptor/   rendezvous descriptor served to browsers
+#   state/secrets/      node seed (0600, created by deploy/onboard.sh)
+# Pin the image in .env (TURNDAG_IMAGE, tag or @sha256: digest) —
+# deploy/rollout.sh is the only supported way to change it.
+name: turn-dag-node
+services:
+  turn-dag-node:
+    image: ${TURNDAG_IMAGE:?set TURNDAG_IMAGE in deploy/.env (see onboard.sh)}
+    build:
+      context: ..
+      target: run
+    command: ["fleet-serve"]
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      TURN_USER: ${TURN_USER:-turn-dag}
+      TURN_PASS: ${TURN_PASS:?set TURN_PASS in deploy/.env (see onboard.sh)}
+      TURNDAG_TUN: ${TURNDAG_TUN:-turndag1}
+      TURNDAG_TURN_IP: ${TURNDAG_TURN_IP:-10.99.1.1}
+      TURNDAG_HOST_IP: ${TURNDAG_HOST_IP:-10.99.1.2}
+      TURNDAG_TURN_PORT: ${TURNDAG_TURN_PORT:-3478}
+      TURNDAG_GRPC_PORT: ${TURNDAG_GRPC_PORT:-50051}
+      TURNDAG_CHECKPOINT_INTERVAL_SECS: ${TURNDAG_CHECKPOINT_INTERVAL_SECS:-5}
+    volumes:
+      - ./state/event-log:/var/lib/turn-dag/event-log
+      - ./state/checkpoints:/var/lib/turn-dag/checkpoints
+      - ./state/descriptor:/var/lib/turn-dag/descriptor
+      - ./state/secrets:/var/lib/turn-dag/secrets
+    healthcheck:
+      test: ["CMD", "test", "-s", "/var/lib/turn-dag/descriptor/descriptor.json"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    restart: "no"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
