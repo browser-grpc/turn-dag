@@ -557,6 +557,153 @@ impl<'a> TurnIssuer<'a> {
     pub fn allocation(&self, ticket_id: &str) -> Option<&TurnCredential> {
         self.allocations.get(ticket_id)
     }
+
+    /// Export the durable issuer registry: spent burns, live
+    /// allocations, per-user tickets, and the ticket counter.
+    /// PoW challenges are deliberately excluded — they are
+    /// short-lived (`pow_ttl_secs`) and simply re-issued after a
+    /// restart. Secret, policy, and the burn checker are operator
+    /// configuration, not state, and are never serialized.
+    pub fn export_state(&self) -> IssuerState {
+        let mut spent_burns: Vec<[u8; 32]> = self.spent_burns.iter().copied().collect();
+        spent_burns.sort_unstable();
+        let mut allocations: Vec<TurnCredential> = self.allocations.values().cloned().collect();
+        allocations.sort_by(|a, b| a.ticket_id.cmp(&b.ticket_id));
+        let mut user_tickets: Vec<(String, Vec<String>)> = self
+            .user_tickets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        user_tickets.sort();
+        IssuerState {
+            spent_burns,
+            allocations,
+            user_tickets,
+            counter: self.counter,
+        }
+    }
+
+    /// Replace this issuer's registry with a previously exported
+    /// one (restart replay). Expired allocations in the snapshot
+    /// stay expired: `verify_credential`/`record_usage` still
+    /// enforce their `expires_at` against the caller's clock.
+    pub fn restore_state(&mut self, state: IssuerState) {
+        self.spent_burns = state.spent_burns.into_iter().collect();
+        self.allocations = state
+            .allocations
+            .into_iter()
+            .map(|c| (c.ticket_id.clone(), c))
+            .collect();
+        self.user_tickets = state.user_tickets.into_iter().collect();
+        self.counter = state.counter;
+    }
+}
+
+/// Durable ticket registry of a [`TurnIssuer`] (see `export_state`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerState {
+    pub spent_burns: Vec<[u8; 32]>,
+    pub allocations: Vec<TurnCredential>,
+    pub user_tickets: Vec<(String, Vec<String>)>,
+    pub counter: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IssuerStateWire {
+    spent_burns: Vec<serde_bytes::ByteArray<32>>,
+    allocations: Vec<TurnCredentialWire>,
+    user_tickets: Vec<(String, Vec<String>)>,
+    counter: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TurnCredentialWire {
+    ticket_id: String,
+    username: String,
+    password: String,
+    expires_at: u64,
+    max_bps: u64,
+    byte_cap: u64,
+    bytes_used: u64,
+}
+
+impl From<&IssuerState> for IssuerStateWire {
+    fn from(s: &IssuerState) -> Self {
+        Self {
+            spent_burns: s
+                .spent_burns
+                .iter()
+                .map(|b| serde_bytes::ByteArray::from(*b))
+                .collect(),
+            allocations: s
+                .allocations
+                .iter()
+                .map(|c| TurnCredentialWire {
+                    ticket_id: c.ticket_id.clone(),
+                    username: c.username.clone(),
+                    password: c.password.clone(),
+                    expires_at: c.expires_at,
+                    max_bps: c.max_bps,
+                    byte_cap: c.byte_cap,
+                    bytes_used: c.bytes_used,
+                })
+                .collect(),
+            user_tickets: s.user_tickets.clone(),
+            counter: s.counter,
+        }
+    }
+}
+
+impl From<IssuerStateWire> for IssuerState {
+    fn from(w: IssuerStateWire) -> Self {
+        Self {
+            spent_burns: w.spent_burns.iter().map(|b| b.into_array()).collect(),
+            allocations: w
+                .allocations
+                .into_iter()
+                .map(|c| TurnCredential {
+                    ticket_id: c.ticket_id,
+                    username: c.username,
+                    password: c.password,
+                    expires_at: c.expires_at,
+                    max_bps: c.max_bps,
+                    byte_cap: c.byte_cap,
+                    bytes_used: c.bytes_used,
+                })
+                .collect(),
+            user_tickets: w.user_tickets,
+            counter: w.counter,
+        }
+    }
+}
+
+impl IssuerState {
+    /// Canonical CBOR encoding (byte strings for burn ids).
+    pub fn to_cbor(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(&IssuerStateWire::from(self), &mut out)
+            .expect("CBOR encoding of issuer state cannot fail");
+        out
+    }
+
+    /// Decode CBOR issuer state; errors on malformed input.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, String> {
+        let wire: IssuerStateWire = ciborium::from_reader(bytes).map_err(|e| e.to_string())?;
+        Ok(wire.into())
+    }
+
+    /// Atomically write the CBOR snapshot to `path` (tmp + rename).
+    pub fn save_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let tmp = path.with_extension("cbor.tmp");
+        std::fs::write(&tmp, self.to_cbor()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Load issuer state written by `save_file`.
+    pub fn load_file(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Self::from_cbor(&bytes)
+    }
 }
 
 // ---------------- relay lifecycle ----------------
@@ -929,6 +1076,38 @@ mod tests {
         assert_eq!(issuer.active_allocations(), 0);
         let req = redeem_req(&mut issuer, "alice", 1_000);
         assert!(issuer.handle_post_redeem(&req, 1_000).body.is_ok());
+    }
+
+    #[test]
+    fn issuer_state_survives_restart_replay() {
+        let checker = Confirmed;
+        let mut issuer = TurnIssuer::new(b"issuer-secret".to_vec(), fast_policy(), &checker);
+        let req = redeem_req(&mut issuer, "alice", 1_000);
+        let cred = issuer.handle_post_redeem(&req, 1_000).body.unwrap()[0].clone();
+        assert!(issuer.verify_credential(&cred.username, &cred.password, 1_100));
+
+        // Restart: a fresh issuer with only the exported registry.
+        let state = IssuerState::from_cbor(&issuer.export_state().to_cbor()).unwrap();
+        let mut revived = TurnIssuer::new(b"issuer-secret".to_vec(), fast_policy(), &checker);
+        revived.restore_state(state);
+        // The live 120s credential still verifies, unexpired only.
+        assert!(revived.verify_credential(&cred.username, &cred.password, 1_100));
+        assert!(!revived.verify_credential(&cred.username, &cred.password, 1_121));
+        assert_eq!(revived.active_allocations(), 1);
+        // The same burn cannot be redeemed again after restart.
+        let mut replay = redeem_req(&mut revived, "alice", 1_000);
+        replay.burn_id = req.burn_id;
+        assert_eq!(
+            revived.handle_post_redeem(&replay, 1_000).body,
+            Err(RedeemError::BurnAlreadyRedeemed)
+        );
+        // New issuance keeps unique ticket ids (counter restored).
+        let mut req2 = redeem_req(&mut revived, "bob", 1_000);
+        req2.burn_id = [99u8; 32];
+        let cred2 = revived.handle_post_redeem(&req2, 1_000).body.unwrap()[0].clone();
+        assert_ne!(cred2.ticket_id, cred.ticket_id);
+        // Malformed snapshots are errors, never panics.
+        assert!(IssuerState::from_cbor(b"junk").is_err());
     }
 
     #[test]

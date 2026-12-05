@@ -1269,6 +1269,7 @@ name = "turn-dag-turn"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "ciborium",
  "hmac",
  "ipnet",
  "libc",
@@ -1276,6 +1277,8 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "serde",
+ "serde_bytes",
  "sha1",
  "sha2",
  "smoltcp",

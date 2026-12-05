@@ -156,6 +156,96 @@ impl BurnReceipt {
     }
 }
 
+/// Why a ledger snapshot could not be restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotError {
+    /// Bytes are not a well-formed CBOR snapshot (or IO failed).
+    Malformed(String),
+    /// Hash chain, sequence, or state replay does not check out.
+    ChainMismatch,
+    /// Snapshot belongs to a different origin node.
+    OriginMismatch,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EntryWire {
+    seq: u64,
+    kind: u8,
+    element_id: serde_bytes::ByteArray<32>,
+    from: Option<serde_bytes::ByteArray<20>>,
+    to: serde_bytes::ByteArray<20>,
+    prev_hash: serde_bytes::ByteArray<32>,
+    hash: serde_bytes::ByteArray<32>,
+    actor_sig: serde_bytes::ByteBuf,
+    origin_sig: serde_bytes::ByteBuf,
+}
+
+impl From<&Entry> for EntryWire {
+    fn from(e: &Entry) -> Self {
+        Self {
+            seq: e.seq,
+            kind: match e.kind {
+                EntryKind::Mint => 1,
+                EntryKind::Transfer => 2,
+                EntryKind::Burn => 3,
+                EntryKind::BondLock => 4,
+                EntryKind::BondUnlock => 5,
+            },
+            element_id: serde_bytes::ByteArray::from(e.element_id.0),
+            from: e.from.map(|f| serde_bytes::ByteArray::from(f.0)),
+            to: serde_bytes::ByteArray::from(e.to.0),
+            prev_hash: serde_bytes::ByteArray::from(e.prev_hash),
+            hash: serde_bytes::ByteArray::from(e.hash),
+            actor_sig: serde_bytes::ByteBuf::from(e.actor_sig.clone()),
+            origin_sig: serde_bytes::ByteBuf::from(e.origin_sig.clone()),
+        }
+    }
+}
+
+impl From<&EntryWire> for Entry {
+    fn from(w: &EntryWire) -> Self {
+        Self {
+            seq: w.seq,
+            kind: match w.kind {
+                2 => EntryKind::Transfer,
+                3 => EntryKind::Burn,
+                4 => EntryKind::BondLock,
+                5 => EntryKind::BondUnlock,
+                _ => EntryKind::Mint,
+            },
+            element_id: ElementId(w.element_id.into_array()),
+            from: w.from.map(|f| PqAddress(f.into_array())),
+            to: PqAddress(w.to.into_array()),
+            prev_hash: w.prev_hash.into_array(),
+            hash: w.hash.into_array(),
+            actor_sig: w.actor_sig.clone().into_vec(),
+            origin_sig: w.origin_sig.clone().into_vec(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LedgerWire {
+    origin: serde_bytes::ByteArray<20>,
+    entries: Vec<EntryWire>,
+    redeemed: Vec<serde_bytes::ByteArray<32>>,
+}
+
+impl From<&Ledger> for LedgerWire {
+    fn from(l: &Ledger) -> Self {
+        let mut redeemed: Vec<[u8; 32]> = l.redeemed.iter().copied().collect();
+        redeemed.sort_unstable();
+        Self {
+            origin: serde_bytes::ByteArray::from(l.origin.0),
+            entries: l.entries.iter().map(EntryWire::from).collect(),
+            redeemed: redeemed
+                .into_iter()
+                .map(serde_bytes::ByteArray::from)
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LedgerError {
     DuplicateElement,
@@ -483,6 +573,154 @@ impl Ledger {
             .any(|e| e.kind == EntryKind::Burn && &e.hash == entry_hash)
     }
 
+    /// Burns already consumed for a relay pass at this node.
+    pub fn redeemed_count(&self) -> usize {
+        self.redeemed.len()
+    }
+
+    /// Canonical CBOR snapshot of the whole ledger: origin, every
+    /// hash-chained entry (with both signatures), and the redeemed
+    /// burn registry. Restoring replays the chain, so element state
+    /// and burn single-use survive a process restart.
+    pub fn to_cbor(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(&LedgerWire::from(self), &mut out)
+            .expect("CBOR encoding of a ledger cannot fail");
+        out
+    }
+
+    /// Restore a ledger from `to_cbor` bytes. The hash chain is
+    /// re-verified entry by entry and element state is rebuilt by
+    /// replay; any tamper or inconsistency is an error, never a
+    /// partially-loaded ledger.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let wire: LedgerWire =
+            ciborium::from_reader(bytes).map_err(|e| SnapshotError::Malformed(e.to_string()))?;
+        let mut ledger = Ledger::new(PqAddress(wire.origin.into_array()));
+        let mut prev = [0u8; 32];
+        for wire_entry in &wire.entries {
+            if !(1..=5).contains(&wire_entry.kind) {
+                return Err(SnapshotError::ChainMismatch);
+            }
+            let entry = Entry::from(wire_entry);
+            if entry.seq != ledger.entries.len() as u64
+                || entry.prev_hash != prev
+                || entry.hash
+                    != entry_hash(
+                        entry.seq,
+                        &entry.prev_hash,
+                        entry.kind,
+                        &entry.element_id,
+                        entry.from.as_ref(),
+                        &entry.to,
+                    )
+            {
+                return Err(SnapshotError::ChainMismatch);
+            }
+            ledger.replay(&entry)?;
+            prev = entry.hash;
+            ledger.entries.push(entry);
+        }
+        ledger.redeemed = wire
+            .redeemed
+            .iter()
+            .map(|h| h.into_array())
+            .filter(|h| ledger.is_burned(h))
+            .collect();
+        if ledger.redeemed.len() != wire.redeemed.len() {
+            return Err(SnapshotError::ChainMismatch);
+        }
+        Ok(ledger)
+    }
+
+    /// Apply one verified entry's state transition while restoring.
+    fn replay(&mut self, entry: &Entry) -> Result<(), SnapshotError> {
+        match entry.kind {
+            EntryKind::Mint => {
+                if self.elements.contains_key(&entry.element_id) {
+                    return Err(SnapshotError::ChainMismatch);
+                }
+                self.elements.insert(
+                    entry.element_id,
+                    Record {
+                        owner: entry.to,
+                        status: LedgerStatus::Unspent,
+                        origin: self.origin,
+                    },
+                );
+            }
+            EntryKind::Transfer => {
+                let rec = self
+                    .elements
+                    .get_mut(&entry.element_id)
+                    .ok_or(SnapshotError::ChainMismatch)?;
+                if rec.status != LedgerStatus::Unspent {
+                    return Err(SnapshotError::ChainMismatch);
+                }
+                rec.owner = entry.to;
+            }
+            EntryKind::Burn => {
+                let rec = self
+                    .elements
+                    .get_mut(&entry.element_id)
+                    .ok_or(SnapshotError::ChainMismatch)?;
+                if rec.status != LedgerStatus::Unspent {
+                    return Err(SnapshotError::ChainMismatch);
+                }
+                rec.status = LedgerStatus::Burned;
+            }
+            EntryKind::BondLock => {
+                let rec = self
+                    .elements
+                    .get_mut(&entry.element_id)
+                    .ok_or(SnapshotError::ChainMismatch)?;
+                if rec.status != LedgerStatus::Unspent {
+                    return Err(SnapshotError::ChainMismatch);
+                }
+                rec.status = LedgerStatus::Bonded;
+            }
+            EntryKind::BondUnlock => {
+                let rec = self
+                    .elements
+                    .get_mut(&entry.element_id)
+                    .ok_or(SnapshotError::ChainMismatch)?;
+                if rec.status != LedgerStatus::Bonded {
+                    return Err(SnapshotError::ChainMismatch);
+                }
+                rec.status = LedgerStatus::Unspent;
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically write the CBOR snapshot to `path` (tmp + rename).
+    pub fn save_file(&self, path: &std::path::Path) -> Result<(), SnapshotError> {
+        let tmp = path.with_extension("cbor.tmp");
+        std::fs::write(&tmp, self.to_cbor())
+            .map_err(|e| SnapshotError::Malformed(e.to_string()))?;
+        std::fs::rename(&tmp, path).map_err(|e| SnapshotError::Malformed(e.to_string()))
+    }
+
+    /// Load a ledger snapshot written by `save_file`.
+    pub fn load_file(path: &std::path::Path) -> Result<Self, SnapshotError> {
+        let bytes = std::fs::read(path).map_err(|e| SnapshotError::Malformed(e.to_string()))?;
+        Self::from_cbor(&bytes)
+    }
+
+    /// Load the snapshot at `path`, or start a fresh ledger for
+    /// `origin` when the file does not exist yet.
+    pub fn load_or_new(path: &std::path::Path, origin: PqAddress) -> Result<Self, SnapshotError> {
+        if path.exists() {
+            let ledger = Self::load_file(path)?;
+            if ledger.origin != origin {
+                return Err(SnapshotError::OriginMismatch);
+            }
+            Ok(ledger)
+        } else {
+            Ok(Ledger::new(origin))
+        }
+    }
+
     /// Full receipt check against this ledger plus signature.
     pub fn verify_receipt(&self, receipt: &BurnReceipt) -> bool {
         receipt.verify_signature()
@@ -637,6 +875,68 @@ mod tests {
         l.bond_unlock(e1, &alice, &origin).unwrap();
         assert_eq!(l.session_quota(&alice.address()), 2);
         assert!(l.verify_chain());
+    }
+
+    #[test]
+    fn snapshot_replay_restores_state_and_single_use() {
+        let origin = wallet(1);
+        let alice = wallet(2);
+        let bob = wallet(3);
+        let mut l = Ledger::new(origin.address());
+        let e1 = ElementId([21u8; 32]);
+        let e2 = ElementId([22u8; 32]);
+        let e3 = ElementId([23u8; 32]);
+        l.mint(e1, &alice, &origin).unwrap();
+        l.mint(e2, &alice, &origin).unwrap();
+        l.mint(e3, &alice, &origin).unwrap();
+        l.transfer(e1, &alice, bob.address(), &origin).unwrap();
+        l.bond_lock(e2, &alice, &origin).unwrap();
+        let receipt = l.burn(e3, &alice, &origin).unwrap();
+        l.mark_redeemed(&receipt.entry_hash).unwrap();
+
+        let mut back = Ledger::from_cbor(&l.to_cbor()).unwrap();
+        assert_eq!(back.origin(), origin.address());
+        assert_eq!(back.entries(), l.entries());
+        assert!(back.verify_chain());
+        assert_eq!(back.balance(&alice.address()), 0);
+        assert_eq!(back.balance(&bob.address()), 1);
+        assert_eq!(back.bond_balance(&alice.address()), 1);
+        assert_eq!(back.session_quota(&alice.address()), 2);
+        assert!(back.verify_receipt(&receipt));
+        // Single-use survives the restart: no second spend, no
+        // second redemption, bonded element still frozen.
+        assert_eq!(
+            back.burn(e3, &alice, &origin),
+            Err(LedgerError::AlreadySpent)
+        );
+        assert_eq!(
+            back.mark_redeemed(&receipt.entry_hash),
+            Err(LedgerError::AlreadyRedeemed)
+        );
+        assert_eq!(
+            back.transfer(e2, &alice, bob.address(), &origin),
+            Err(LedgerError::AlreadySpent)
+        );
+        // And the restored ledger keeps appending on the same chain.
+        back.bond_unlock(e2, &alice, &origin).unwrap();
+        assert!(back.verify_chain());
+        assert_eq!(back.entries().len(), l.entries().len() + 1);
+
+        // Tampered or truncated snapshots never load.
+        let mut bad = l.to_cbor();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 1;
+        assert!(Ledger::from_cbor(&bad).is_err());
+        assert!(Ledger::from_cbor(&l.to_cbor()[..8]).is_err());
+        assert_eq!(
+            Ledger::load_or_new(
+                std::path::Path::new("/nonexistent-turndag-test/state.cbor"),
+                wallet(9).address(),
+            )
+            .unwrap()
+            .origin(),
+            wallet(9).address()
+        );
     }
 
     #[test]

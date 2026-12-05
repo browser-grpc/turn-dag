@@ -8,6 +8,7 @@ relay destination is refused. Pub/sub is the git-branch log.
 
 | Path | What persists |
 | --- | --- |
+| `state/ledger/node-state.cbor` | Serial ledger + redeemed-burn registry + live pass expiries (CBOR; CLI `mint|transfer|burn|relaypass --state-file`, `status --state-file`) |
 | `state/event-log/` | Git-branch pub/sub log — the persistent ledger (branch head, seq) |
 | `state/checkpoints/checkpoint-seed.hex` | Operator checkpoint signer seed (0600) |
 | `state/checkpoints/checkpoint.cbor` | Latest signed branch-head checkpoint |
@@ -57,11 +58,12 @@ sequence survive an image change.
 
 ## Production follow-ups (not in Tier-1)
 
-- Ticket-registry persistence: issued relay-pass tickets are
-  in-process today; a restart drops live 120 s credentials.
+- Issuer persistence in the long-lived wire servers: `TurnIssuer`
+  now exports/restores its ticket registry as CBOR
+  (`export_state`/`restore_state`, file helpers included) and the
+  ledger/Node state persists as above, but the `serve-*` wire
+  processes do not yet save/restore issuer state on a timer.
 - Checkpoint persistence beyond the latest file (history/audit trail).
-- Ledger persistence for minted-element state (the pub/sub git log
-  already persists; element ledger state is in-process).
 - `SessionChainKeeper` wired into the live renewal path, a published
   registry image with digest provenance, and a multi-host control
   plane (inventory of signer pins, staged rollout).

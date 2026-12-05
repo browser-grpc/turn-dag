@@ -17,7 +17,7 @@
 set -eu
 cd "$(dirname "$0")"
 IMAGE="${1:-turn-dag-node:$(git -C .. rev-parse --short HEAD 2>/dev/null || echo dev)}"
-mkdir -p state/event-log state/checkpoints state/descriptor state/secrets
+mkdir -p state/ledger state/event-log state/checkpoints state/descriptor state/secrets
 chmod 700 state/secrets state/checkpoints
 run_node() { docker run --rm -v "$PWD/state:/var/lib/turn-dag" "$IMAGE" "$@"; }
 if [ ! -s state/secrets/node-seed.hex ]; then

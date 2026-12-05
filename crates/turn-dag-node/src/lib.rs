@@ -37,15 +37,90 @@ pub struct Node {
     active_passes: std::collections::HashMap<PqAddress, Vec<u64>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NodeStateWire {
+    ledger: serde_bytes::ByteBuf,
+    active_passes: Vec<(serde_bytes::ByteArray<20>, Vec<u64>)>,
+}
+
 impl Node {
     pub fn new(name: &str, seed: u8) -> Self {
-        let wallet = wallet(seed);
+        Self::from_wallet(name, wallet(seed))
+    }
+
+    /// A node around an existing origin wallet (e.g. restored
+    /// from a seed file); the ledger is bound to its address.
+    pub fn from_wallet(name: &str, wallet: HotWallet) -> Self {
         let ledger = Ledger::new(wallet.address());
         Self {
             name: name.into(),
             ledger,
             wallet,
             active_passes: Default::default(),
+        }
+    }
+
+    /// Persist the node's durable state (serial ledger incl. the
+    /// redeemed-burn registry, plus live relay-pass expiries) as
+    /// one CBOR file, written atomically (tmp + rename).
+    pub fn save_state(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut active: Vec<(PqAddress, Vec<u64>)> = self
+            .active_passes
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        active.sort_by_key(|(a, _)| a.0);
+        let wire = NodeStateWire {
+            ledger: serde_bytes::ByteBuf::from(self.ledger.to_cbor()),
+            active_passes: active
+                .into_iter()
+                .map(|(a, exps)| (serde_bytes::ByteArray::from(a.0), exps))
+                .collect(),
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&wire, &mut bytes).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("cbor.tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Restore a node saved by `save_state`. The snapshot's ledger
+    /// origin must match this wallet's address — a state file from
+    /// another node is rejected, never merged.
+    pub fn load_state(
+        name: &str,
+        wallet: HotWallet,
+        path: &std::path::Path,
+    ) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let wire: NodeStateWire = ciborium::from_reader(&bytes[..]).map_err(|e| e.to_string())?;
+        let ledger = Ledger::from_cbor(&wire.ledger).map_err(|e| format!("{e:?}"))?;
+        if ledger.origin() != wallet.address() {
+            return Err(format!(
+                "{:?}",
+                turn_dag_ledger::SnapshotError::OriginMismatch
+            ));
+        }
+        let mut node = Self::from_wallet(name, wallet);
+        node.ledger = ledger;
+        node.active_passes = wire
+            .active_passes
+            .into_iter()
+            .map(|(a, exps)| (PqAddress(a.into_array()), exps))
+            .collect();
+        Ok(node)
+    }
+
+    /// Restore from `path` when it exists, else a fresh node.
+    pub fn load_or_new_state(
+        name: &str,
+        wallet: HotWallet,
+        path: &std::path::Path,
+    ) -> Result<Self, String> {
+        if path.exists() {
+            Self::load_state(name, wallet, path)
+        } else {
+            Ok(Self::from_wallet(name, wallet))
         }
     }
     pub fn address(&self) -> PqAddress {
@@ -318,6 +393,48 @@ mod tests {
             "169.254.169.254".parse().unwrap()
         ));
         let _ = Transport::Udp;
+    }
+
+    #[test]
+    fn node_state_restart_replay_preserves_ledger_and_passes() {
+        let dir = std::env::temp_dir().join(format!("turndag-node-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("node-state.cbor");
+        let alice = wallet(7);
+        let bob = wallet(8);
+        let client: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let peer: std::net::IpAddr = "203.0.113.20".parse().unwrap();
+        let receipt;
+        {
+            let mut n = Node::new("relay-1", 9);
+            let (e1, _) = n.mint_for(&alice, 1, 1_000).unwrap();
+            let (e2, _) = n.mint_for(&alice, 1, 1_010).unwrap();
+            n.transfer(e1, &alice, bob.address()).unwrap();
+            receipt = n.burn(e2, &alice).unwrap();
+            let cred = n.relay_pass(&receipt, &alice, client, peer, 2_000).unwrap();
+            assert_eq!(cred.expires_at, 2_120);
+            n.save_state(&path).unwrap();
+        }
+        // Restart from the file only: ledger, redemption, quota live.
+        let mut back = Node::load_state("relay-1", wallet(9), &path).unwrap();
+        assert_eq!(back.ledger.len(), 4);
+        assert!(back.ledger.verify_chain());
+        assert_eq!(back.balance(&bob.address()), 1);
+        assert!(back.ledger.is_redeemed(&receipt.entry_hash));
+        assert_eq!(back.ledger.redeemed_count(), 1);
+        // Burn replay and double spend still fail after restart.
+        assert!(back
+            .relay_pass(&receipt, &alice, client, peer, 2_010)
+            .is_err());
+        // Alice's live pass still counts against her session quota.
+        let (e3, _) = back.mint_for(&alice, 1, 1_020).unwrap();
+        let receipt3 = back.burn(e3, &alice).unwrap();
+        assert!(back
+            .relay_pass(&receipt3, &alice, client, peer, 2_010)
+            .is_err());
+        // A different origin wallet cannot load this state file.
+        assert!(Node::load_state("relay-1", wallet(10), &path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

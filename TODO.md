@@ -463,6 +463,22 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   Follow-ups: ticket-registry persistence, checkpoint history,
   element-ledger persistence, registry-published digest images,
   multi-host control plane.
+- **State persistence (CBOR snapshots, replay-on-start)**: the
+  serial ledger (`Ledger::to_cbor/from_cbor`, `save_file/load_file/
+  load_or_new`) snapshots origin + every hash-chained entry + the
+  redeemed-burn registry; restore re-verifies the chain and replays
+  mint/transfer/burn/bond transitions, so double-spend and burn
+  single-use survive restarts (tampered snapshots never load).
+  `TurnIssuer::export_state/restore_state` persists spent burns,
+  live allocations, per-user tickets, and the ticket counter
+  (PoW challenges stay ephemeral). `Node::save_state/load_state`
+  combines the ledger with live relay-pass expiries, origin-checked
+  against the restoring wallet. CLI: `mint|transfer|burn|relaypass
+  --state-file FILE` and `status --state-file FILE --seed-byte N`;
+  fleet volume `state/ledger/node-state.cbor`. Remaining:
+  `serve-*` wire processes saving/restoring issuer state on a
+  timer, checkpoint history, registry-published digest images,
+  multi-host control plane.
 - Browser coverage does this over TURN/TCP only: tag-filtered live
   delivery (`o1`, noise on another topic, `o2`) and a fresh
   subscription replaying `o1,o2` from git before receiving live

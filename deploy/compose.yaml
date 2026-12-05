@@ -2,7 +2,8 @@
 # Browsers reach ONLY the embedded grpc-dc server, only over TURN/TCP
 # (dedicated-upstream mode in serve-grpc). All durable state is in
 # bind mounts under ./state so a host rebuild keeps the same node:
-#   state/event-log/    git-branch pub/sub log (persistent ledger)
+#   state/ledger/       node-state.cbor (serial ledger + ticket
+#                       registry; CLI flows use --state-file there)
 #   state/checkpoints/  checkpoint signer seed (0600) + checkpoint.cbor
 #   state/descriptor/   rendezvous descriptor served to browsers
 #   state/secrets/      node seed (0600, created by deploy/onboard.sh)
@@ -29,6 +30,7 @@ services:
       TURNDAG_GRPC_PORT: ${TURNDAG_GRPC_PORT:-50051}
       TURNDAG_CHECKPOINT_INTERVAL_SECS: ${TURNDAG_CHECKPOINT_INTERVAL_SECS:-5}
     volumes:
+      - ./state/ledger:/var/lib/turn-dag/ledger
       - ./state/event-log:/var/lib/turn-dag/event-log
       - ./state/checkpoints:/var/lib/turn-dag/checkpoints
       - ./state/descriptor:/var/lib/turn-dag/descriptor

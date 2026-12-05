@@ -11,11 +11,8 @@ turn-dag-node - ledger node + minter + TURN issuer (in-process, smoltcp virtual 
 USAGE:
   turn-dag-node [--help|help]
   turn-dag-node init
-  turn-dag-node status
-  turn-dag-node mint
-  turn-dag-node transfer
-  turn-dag-node burn
-  turn-dag-node relaypass   (burn -> 120s TURN credential)
+  turn-dag-node status [--state-file FILE] [--seed-byte N]
+  turn-dag-node mint|transfer|burn|relaypass [--state-file FILE]  (persist ledger + ticket registry as CBOR)
   turn-dag-node demo
   turn-dag-node stack
   turn-dag-node serve-udp [--addr 127.0.0.1:3478] [--relay-ip IP] [--user USER --pass PASS] [--rest-secret HEX --ticket ID] [--total-quota N]
@@ -70,6 +67,12 @@ fn main() {
     }
     if cmd == "issuer-stdio" {
         std::process::exit(issuer_stdio());
+    }
+    if cmd == "status" {
+        std::process::exit(status_cmd(&args[2..]));
+    }
+    if matches!(cmd, "mint" | "transfer" | "burn" | "relaypass" | "demo") {
+        std::process::exit(flow_stateful(cmd, &args[2..]));
     }
     std::process::exit(run(cmd));
 }
@@ -845,11 +848,80 @@ fn run(cmd: &str) -> i32 {
     }
 }
 
+/// `status [--state-file FILE] [--seed-byte N]`: with a state
+/// file, report the persisted ledger (entries + redeemed burns)
+/// instead of a fresh in-process node.
+fn status_cmd(args: &[String]) -> i32 {
+    let Some(path) = arg_val(args, "--state-file") else {
+        return run("status");
+    };
+    let seed_byte: u8 = arg_val(args, "--seed-byte")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let node = match Node::load_or_new_state(
+        "node-1",
+        turn_dag_node::wallet(seed_byte),
+        std::path::Path::new(&path),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("status: load state: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "node status: ok address={} origin={} ledger_entries={} redeemed_burns={} state_file={}",
+        hex(&node.address().0),
+        hex(&node.ledger.origin().0),
+        node.ledger.len(),
+        node.ledger.redeemed_count(),
+        path
+    );
+    0
+}
+
+/// Flow commands with durable state: load the node from
+/// `--state-file` (fresh when absent), run the flow, and save the
+/// ledger + ticket registry back on success. Without the flag the
+/// historical in-process demo behavior is kept.
+fn flow_stateful(cmd: &str, args: &[String]) -> i32 {
+    let Some(path) = arg_val(args, "--state-file") else {
+        return flow(cmd);
+    };
+    let mut node = match Node::load_or_new_state(
+        "relay-1",
+        turn_dag_node::wallet(9),
+        std::path::Path::new(&path),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("{cmd}: load state: {e}");
+            return 1;
+        }
+    };
+    let rc = flow_with(cmd, &mut node);
+    if rc == 0 {
+        if let Err(e) = node.save_state(std::path::Path::new(&path)) {
+            eprintln!("{cmd}: save state: {e}");
+            return 1;
+        }
+        println!(
+            "state saved: file={path} ledger_entries={}",
+            node.ledger.len()
+        );
+    }
+    rc
+}
+
 fn flow(cmd: &str) -> i32 {
+    let mut node = Node::new("relay-1", 9);
+    flow_with(cmd, &mut node)
+}
+
+fn flow_with(cmd: &str, node: &mut Node) -> i32 {
     // One origin node (relay-1) plus two user wallets. Coins are
     // bound to relay-1's ledger: minted, transferred, and burned
     // there serially - no bond, no voting, no DAG.
-    let mut node = Node::new("relay-1", 9);
     let alice_wallet = wallet(1);
     let bob = wallet(2);
     println!(
