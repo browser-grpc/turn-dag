@@ -38,6 +38,14 @@ impl LiveUdpTurnServer {
     pub fn allocation_count(&self) -> usize {
         self.server.allocation_count()
     }
+    /// Persist the wire server's durable state (allocations,
+    /// burn-ticket registry, chain sessions) to `path`.
+    pub fn save_state_file(&self, path: &std::path::Path) -> io::Result<()> {
+        self.server
+            .export_state()
+            .save_file(path)
+            .map_err(io::Error::other)
+    }
     fn now() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -303,6 +311,15 @@ pub struct LiveTlsTurnServer<D: Device> {
 }
 
 impl<D: Device> LiveTlsTurnServer<D> {
+    /// Persist the wire server's durable state (allocations,
+    /// burn-ticket registry, chain sessions) to `path`.
+    pub fn save_state_file(&self, path: &std::path::Path) -> io::Result<()> {
+        self.turn
+            .export_state()
+            .save_file(path)
+            .map_err(io::Error::other)
+    }
+
     pub fn new(
         stack: UserSpaceStack<D>,
         config: Arc<rustls::ServerConfig>,

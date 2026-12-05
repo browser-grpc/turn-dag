@@ -1675,12 +1675,19 @@ try {
               await close(crPage, 'wk-replay-subscriber');
               await close(wkPage, 'wk-replay-publisher-2');
               if (process.env.CHECKPOINT_FILE) {
+                // Trust anchor comes bundled in the descriptor
+                // (checkpointSigner); env is only a fallback.
+                let descriptorSigner = null;
+                try {
+                  descriptorSigner = JSON.parse(fs.readFileSync(process.env.GRPC_DESCRIPTOR_FILE, 'utf8')).checkpointSigner || null;
+                } catch { /* fall back to env */ }
+                const pinnedSigner = descriptorSigner || process.env.CHECKPOINT_SIGNER;
                 let checkpoint = null;
                 for (let attempt = 0; attempt < 40; attempt++) {
                   const bytes = Array.from(fs.readFileSync(process.env.CHECKPOINT_FILE));
                   checkpoint = await crPage.evaluate(
                     ({ bytes, signer }) => window.__verifyBranchCheckpoint(bytes, signer),
-                    { bytes, signer: process.env.CHECKPOINT_SIGNER },
+                    { bytes, signer: pinnedSigner },
                   );
                   if (checkpoint.lastSeq >= wrSeqs[2]) break;
                   await crPage.waitForTimeout(250);
@@ -1689,7 +1696,8 @@ try {
                   && checkpoint.branch === 'grpc-dc-events'
                   && /^[0-9a-f]{40}$/.test(checkpoint.head)
                   && checkpoint.lastSeq >= wrSeqs[2]
-                  && checkpoint.signer === process.env.CHECKPOINT_SIGNER;
+                  && checkpoint.signer === pinnedSigner
+                  && /^[0-9a-f]{40}$/.test(pinnedSigner || '');
                 record('grpc:branch-checkpoint-verified', checkpointOk ? 'PASS' : 'FAIL',
                   `browser verified signed branch head=${checkpoint?.head?.slice(0, 12)} lastSeq=${checkpoint?.lastSeq}`);
               }

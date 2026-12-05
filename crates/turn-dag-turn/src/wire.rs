@@ -39,6 +39,10 @@ pub mod attr_type {
     pub const NONCE: u16 = 0x0015;
     pub const FINGERPRINT: u16 = 0x8028;
     pub const SOFTWARE: u16 = 0x8022;
+    /// turn-dag session-chain link (comprehension-optional):
+    /// 8-byte big-endian nonce of the next `SessionChainKeeper`
+    /// link, carried on Refresh to prove sequential re-PoW.
+    pub const SESSION_CHAIN_LINK: u16 = 0x8023;
 }
 /// STUN message classes, encoded in bits 4 and 8 of the type field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +319,133 @@ pub fn error_code(m: &StunMessage) -> Option<u16> {
     Some(v[2] as u16 * 100 + v[3] as u16)
 }
 
+/// Durable wire-server state (see `TurnServer::export_state`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireServerState {
+    pub next_port: u16,
+    pub burn_tickets: Option<Vec<String>>,
+    pub allocations: Vec<WireAllocationState>,
+    pub chain_sessions: Vec<crate::ChainSession>,
+}
+
+/// One exported live allocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireAllocationState {
+    pub client: SocketAddr,
+    pub relayed: SocketAddr,
+    pub expires_at: u64,
+    pub ticket: Option<String>,
+    pub bytes_used: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireServerStateWire {
+    next_port: u16,
+    burn_tickets: Option<Vec<String>>,
+    allocations: Vec<WireAllocationStateWire>,
+    chain_sessions: Vec<ChainSessionWire>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireAllocationStateWire {
+    client: String,
+    relayed: String,
+    expires_at: u64,
+    ticket: Option<String>,
+    bytes_used: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ChainSessionWire {
+    ticket: String,
+    head: serde_bytes::ByteArray<32>,
+    links: u64,
+    last_link_at: u64,
+}
+
+impl From<&WireServerState> for WireServerStateWire {
+    fn from(s: &WireServerState) -> Self {
+        Self {
+            next_port: s.next_port,
+            burn_tickets: s.burn_tickets.clone(),
+            allocations: s
+                .allocations
+                .iter()
+                .map(|a| WireAllocationStateWire {
+                    client: a.client.to_string(),
+                    relayed: a.relayed.to_string(),
+                    expires_at: a.expires_at,
+                    ticket: a.ticket.clone(),
+                    bytes_used: a.bytes_used,
+                })
+                .collect(),
+            chain_sessions: s
+                .chain_sessions
+                .iter()
+                .map(|c| ChainSessionWire {
+                    ticket: c.ticket.clone(),
+                    head: serde_bytes::ByteArray::from(c.head),
+                    links: c.links,
+                    last_link_at: c.last_link_at,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl WireServerState {
+    /// Canonical CBOR encoding of the wire state.
+    pub fn to_cbor(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        ciborium::into_writer(&WireServerStateWire::from(self), &mut out)
+            .expect("CBOR encoding of wire state cannot fail");
+        out
+    }
+
+    /// Decode CBOR wire state; errors on malformed input.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, String> {
+        let w: WireServerStateWire = ciborium::from_reader(bytes).map_err(|e| e.to_string())?;
+        let mut allocations = Vec::with_capacity(w.allocations.len());
+        for a in w.allocations {
+            allocations.push(WireAllocationState {
+                client: a.client.parse().map_err(|e| format!("{e}"))?,
+                relayed: a.relayed.parse().map_err(|e| format!("{e}"))?,
+                expires_at: a.expires_at,
+                ticket: a.ticket,
+                bytes_used: a.bytes_used,
+            });
+        }
+        Ok(Self {
+            next_port: w.next_port,
+            burn_tickets: w.burn_tickets,
+            allocations,
+            chain_sessions: w
+                .chain_sessions
+                .into_iter()
+                .map(|c| crate::ChainSession {
+                    ticket: c.ticket,
+                    head: c.head.into_array(),
+                    links: c.links,
+                    last_link_at: c.last_link_at,
+                })
+                .collect(),
+        })
+    }
+
+    /// Atomically write the CBOR snapshot to `path` (tmp + rename).
+    pub fn save_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let tmp = path.with_extension("cbor.tmp");
+        std::fs::write(&tmp, self.to_cbor()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Load wire state written by `save_file`.
+    pub fn load_file(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Self::from_cbor(&bytes)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Allocation {
     relayed: SocketAddr,
@@ -406,6 +537,10 @@ pub struct TurnServer {
     /// traffic from. In particular, allocation-to-allocation relaying
     /// is disabled.
     dedicated_upstream: Option<SocketAddr>,
+    /// Session-chain enforcement on Refresh (opt-in): when set,
+    /// ticketed allocations must present sequential re-PoW links
+    /// (`SESSION_CHAIN_LINK`) to renew past the freshness interval.
+    chain_keeper: Option<crate::SessionChainKeeper>,
 }
 impl TurnServer {
     pub fn new(server_ip: IpAddr) -> Self {
@@ -424,6 +559,90 @@ impl TurnServer {
             max_bps: 16_384,
             allowed_peers: Default::default(),
             dedicated_upstream: None,
+            chain_keeper: None,
+        }
+    }
+
+    /// Enforce sequential session-chain re-PoW on Refresh for
+    /// ticketed allocations (see `SessionChainKeeper`). Static-
+    /// credential allocations without an issuer ticket are exempt.
+    pub fn with_session_chain(mut self, policy: &crate::AllocationPolicy) -> Self {
+        self.chain_keeper = Some(crate::SessionChainKeeper::new(policy));
+        self
+    }
+
+    /// Verified chain links so far for `ticket` (0 when unknown or
+    /// chain enforcement is off).
+    pub fn session_chain_links(&self, ticket: &str) -> u64 {
+        self.chain_keeper
+            .as_ref()
+            .map(|k| k.links(ticket))
+            .unwrap_or(0)
+    }
+
+    /// Export durable wire state (next relay port, burn-ticket
+    /// registry, live allocations, session-chain sessions) so a
+    /// restarted serve-* process resumes instead of dropping
+    /// live allocations. Permissions/channels are client state
+    /// and are re-created by ICE after a restart.
+    pub fn export_state(&self) -> WireServerState {
+        let mut allocations: Vec<WireAllocationState> = self
+            .allocations
+            .iter()
+            .map(|(client, a)| WireAllocationState {
+                client: *client,
+                relayed: a.relayed,
+                expires_at: a.expires_at,
+                ticket: a.ticket.clone(),
+                bytes_used: a.bytes,
+            })
+            .collect();
+        allocations.sort_by_key(|a| a.client);
+        WireServerState {
+            next_port: self.next_port,
+            burn_tickets: self.burn_tickets.as_ref().map(|s| {
+                let mut v: Vec<String> = s.iter().cloned().collect();
+                v.sort();
+                v
+            }),
+            allocations,
+            chain_sessions: self
+                .chain_keeper
+                .as_ref()
+                .map(|k| k.export_sessions())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Restore state from `export_state` (restart replay). Rate
+    /// token buckets restart full; allocations keep their expiry
+    /// and byte counts.
+    pub fn restore_state(&mut self, state: WireServerState, now: u64) {
+        self.next_port = state.next_port;
+        if state.burn_tickets.is_some() {
+            self.burn_tickets = state.burn_tickets.map(|v| v.into_iter().collect());
+        }
+        self.allocations = state
+            .allocations
+            .into_iter()
+            .map(|a| {
+                (
+                    a.client,
+                    Allocation {
+                        relayed: a.relayed,
+                        expires_at: a.expires_at,
+                        permissions: HashSet::new(),
+                        channels: HashMap::new(),
+                        bytes: a.bytes_used,
+                        ticket: a.ticket,
+                        tokens: self.max_bps,
+                        last_refill: now,
+                    },
+                )
+            })
+            .collect();
+        if let Some(keeper) = &mut self.chain_keeper {
+            keeper.restore_sessions(state.chain_sessions);
         }
     }
     /// Override `total-quota` (default 200, spec coturn tuning).
@@ -705,6 +924,9 @@ impl TurnServer {
         }
         let relayed = SocketAddr::new(self.server_ip, self.next_port);
         self.next_port = self.next_port.wrapping_add(1).max(49152);
+        if let (Some(keeper), Some(t)) = (&mut self.chain_keeper, &ticket) {
+            keeper.register(t, now);
+        }
         self.allocations.insert(
             src,
             Allocation {
@@ -741,8 +963,32 @@ impl TurnServer {
             .map(|v| u32::from_be_bytes(v[..4].try_into().unwrap()) as u64)
             .unwrap_or(self.max_lifetime_secs);
         if lifetime == 0 {
-            self.allocations.remove(&src);
-        } else if let Some(a) = self.allocations.get_mut(&src) {
+            let removed = self.allocations.remove(&src);
+            if let (Some(keeper), Some(a)) = (&mut self.chain_keeper, &removed) {
+                if let Some(t) = &a.ticket {
+                    keeper.forget(t);
+                }
+            }
+        } else if self.allocations.contains_key(&src) {
+            // Session-chain gate: a ticketed allocation renews only
+            // while fresh, or by presenting the next sequential
+            // re-PoW link (precomputed links cannot exist - each
+            // preimage contains the current head).
+            let ticket = self.allocations[&src].ticket.clone();
+            if let (Some(ticket), Some(keeper)) = (ticket, &mut self.chain_keeper) {
+                let nonce = msg
+                    .attr(attr_type::SESSION_CHAIN_LINK)
+                    .filter(|v| v.len() == 8)
+                    .map(|v| u64::from_be_bytes(v.try_into().unwrap()));
+                let ok = match nonce {
+                    Some(n) => keeper.submit_link(&ticket, &crate::ChainLink { nonce: n }, now),
+                    None => keeper.is_fresh(&ticket, now),
+                };
+                if !ok {
+                    return self.respond(err_response(msg, 403, "Stale session chain link"), msg);
+                }
+            }
+            let a = self.allocations.get_mut(&src).unwrap();
             a.expires_at = now + lifetime.min(self.max_lifetime_secs);
         } else {
             return self.respond(err_response(msg, 437, "Allocation Mismatch"), msg);
@@ -1133,6 +1379,102 @@ mod tests {
         );
         let dup = decode_ok(s2.handle(&alloc_with(user), c2, 100));
         assert_eq!(error_code(&dup), Some(486));
+    }
+
+    #[test]
+    fn refresh_requires_fresh_session_chain_link_when_enabled() {
+        let policy = crate::AllocationPolicy {
+            session_link_bits: 8,
+            session_link_interval_secs: 30,
+            ..crate::AllocationPolicy::default()
+        };
+        let user = "9999999999:pow:ticketchain1";
+        let mut creds = std::collections::HashMap::new();
+        creds.insert(user.to_string(), "wonderland".to_string());
+        let mut s = TurnServer::new("127.0.0.1".parse().unwrap())
+            .with_auth("turn-dag", creds)
+            .with_session_chain(&policy);
+        let nonce = s.nonce.clone();
+        let alloc = signed_allocate(user, "wonderland", &nonce);
+        assert_eq!(
+            decode_ok(s.handle(&alloc, client(), 1_000)).class,
+            Class::Success
+        );
+        let refresh = |link: Option<u64>, lifetime: u32| {
+            let mut m = StunMessage::new(method::REFRESH, Class::Request, txn());
+            m.push_attr(attr_type::LIFETIME, lifetime.to_be_bytes().to_vec());
+            m.push_attr(attr_type::USERNAME, user.as_bytes().to_vec());
+            m.push_attr(attr_type::REALM, b"turn-dag".to_vec());
+            m.push_attr(attr_type::NONCE, nonce.as_bytes().to_vec());
+            if let Some(n) = link {
+                m.push_attr(attr_type::SESSION_CHAIN_LINK, n.to_be_bytes().to_vec());
+            }
+            sign_wire(m, Some(&integrity_key(user, "turn-dag", "wonderland")))
+        };
+        // Within the freshness interval a plain Refresh renews.
+        assert_eq!(
+            decode_ok(s.handle(&refresh(None, 120), client(), 1_010)).class,
+            Class::Success
+        );
+        // Past it, Refresh without the next sequential link is 403.
+        let stale = decode_ok(s.handle(&refresh(None, 120), client(), 1_040));
+        assert_eq!(error_code(&stale), Some(403));
+        // A link that does not solve the current head also fails.
+        let head = crate::chain_genesis("ticketchain1");
+        let bad_nonce = (0u64..)
+            .find(|n| !crate::verify_chain_link(&head, &crate::ChainLink { nonce: *n }, 8))
+            .unwrap();
+        let bad = decode_ok(s.handle(&refresh(Some(bad_nonce), 120), client(), 1_040));
+        assert_eq!(error_code(&bad), Some(403));
+        // The correct next link (genesis head for this ticket) renews.
+        let link = crate::solve_chain_link(&crate::chain_genesis("ticketchain1"), 8);
+        assert_eq!(
+            decode_ok(s.handle(&refresh(Some(link.nonce), 120), client(), 1_040)).class,
+            Class::Success
+        );
+        assert_eq!(s.session_chain_links("ticketchain1"), 1);
+        // Replaying the same link later fails: the head has moved.
+        let replay = decode_ok(s.handle(&refresh(Some(link.nonce), 120), client(), 1_080));
+        assert_eq!(error_code(&replay), Some(403));
+        // Refresh lifetime 0 always deletes (and forgets the chain).
+        assert_eq!(
+            decode_ok(s.handle(&refresh(None, 0), client(), 1_080)).class,
+            Class::Success
+        );
+        assert_eq!(s.allocation_count(), 0);
+        assert_eq!(s.session_chain_links("ticketchain1"), 0);
+    }
+
+    #[test]
+    fn wire_state_restores_allocations_across_restart() {
+        let mut s = server().with_burn_tickets(vec!["tick-a".to_string(), "tick-b".to_string()]);
+        decode_ok(s.handle(&allocate_req(), client(), 100));
+        let relayed = s.relayed_address(&client()).unwrap();
+        assert_eq!(s.allocation_count(), 1);
+        let state = WireServerState::from_cbor(&s.export_state().to_cbor()).unwrap();
+        assert_eq!(state.burn_tickets.as_ref().unwrap().len(), 2);
+        // Restart: a fresh server with only the restored state.
+        let mut back = server();
+        back.restore_state(state, 110);
+        assert_eq!(back.allocation_count(), 1);
+        assert_eq!(back.relayed_address(&client()), Some(relayed));
+        // The restored allocation still refreshes and expires.
+        let refresh = |lifetime: u32| {
+            let mut m = StunMessage::new(method::REFRESH, Class::Request, txn());
+            m.push_attr(attr_type::LIFETIME, lifetime.to_be_bytes().to_vec());
+            m.encode()
+        };
+        assert_eq!(
+            decode_ok(back.handle(&refresh(60), client(), 110)).class,
+            Class::Success
+        );
+        back.restore_state(back.export_state(), 200);
+        assert_eq!(
+            back.allocation_count(),
+            1,
+            "snapshot round-trips its own state"
+        );
+        assert!(WireServerState::from_cbor(b"junk").is_err());
     }
 
     #[test]

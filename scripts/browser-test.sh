@@ -58,8 +58,8 @@ if [ -c /dev/net/tun ]; then
     export TURN_TCP_URL="turn:10.99.1.1:3478?transport=tcp"
     export GRPC_DESCRIPTOR_FILE=/tmp/grpc-descriptor.json
     export CHECKPOINT_FILE=/tmp/grpc-checkpoint.cbor
-    CHECKPOINT_SIGNER="$(grep -o 'checkpoint signer=[0-9a-f]*' /tmp/grpc-server.log | tail -1 | cut -d= -f2)"
-    export CHECKPOINT_SIGNER
+    # The checkpoint signer pin is bundled in the descriptor
+    # (checkpointSigner); run.mjs derives it from there.
     echo "grpc: embedded grpc-dc server via TURN/TCP (tun turndag1, dedicated upstream 10.99.1.2:50051)"
   else
     echo "grpc: serve-grpc/TUN setup failed; TURN/TCP + gRPC sub-tests will SKIP"

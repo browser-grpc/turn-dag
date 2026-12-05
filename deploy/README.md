@@ -56,14 +56,20 @@ sequence survive an image change.
 - Health: Compose healthcheck reads the descriptor file; `systemctl
   status turn-dag-node` reflects the Compose stack.
 
-## Production follow-ups (not in Tier-1)
+## Multi-host control plane
 
-- Issuer persistence in the long-lived wire servers: `TurnIssuer`
-  now exports/restores its ticket registry as CBOR
-  (`export_state`/`restore_state`, file helpers included) and the
-  ledger/Node state persists as above, but the `serve-*` wire
-  processes do not yet save/restore issuer state on a timer.
-- Checkpoint persistence beyond the latest file (history/audit trail).
-- `SessionChainKeeper` wired into the live renewal path, a published
-  registry image with digest provenance, and a multi-host control
-  plane (inventory of signer pins, staged rollout).
+`deploy/control.sh` with `deploy/fleet.inventory` (copy
+`fleet.inventory.example`): `status` (per-host health + signer
+pin, read from the descriptor's bundled `checkpointSigner`),
+`pins` (live pins to record in the inventory), and staged
+`rollout IMAGE[@digest]` — host-by-host, health-gated, stops at
+the first failure. Images are published to GHCR by the
+`publish-image` workflow with the digest printed for pinning.
+
+## Production follow-ups
+
+- Nothing structural remains from the Tier-1 list. Next growth:
+  browser clients presenting session-chain links natively (the
+  wire attribute exists; dc-webrtc Refresh does not send it yet),
+  checkpoint-history pruning policy, and control-plane inventory
+  auto-sync from `control.sh pins`.

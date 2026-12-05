@@ -390,6 +390,39 @@ fn sig_verify_cmd(args: &[String]) -> i32 {
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(2_000)
+}
+
+/// Restore a wire server's durable state (live allocations,
+/// burn-ticket registry, chain sessions) from `--state-file`
+/// when the file exists; a fresh server state otherwise.
+fn restore_wire_state(
+    mut server: turn_dag_turn::wire::TurnServer,
+    state_file: &Option<String>,
+    label: &str,
+) -> Result<turn_dag_turn::wire::TurnServer, i32> {
+    if let Some(path) = state_file {
+        let p = std::path::Path::new(path);
+        if p.exists() {
+            match turn_dag_turn::wire::WireServerState::load_file(p) {
+                Ok(state) => {
+                    server.restore_state(state, now_secs());
+                    println!("{label}: restored wire state from {path}");
+                }
+                Err(e) => {
+                    eprintln!("{label}: load wire state {path}: {e}");
+                    return Err(1);
+                }
+            }
+        }
+    }
+    Ok(server)
+}
+
 fn serve_udp(args: &[String]) -> i32 {
     let mut addr = "127.0.0.1:3478".to_string();
     let mut relay_ip: Option<String> = None;
@@ -398,6 +431,7 @@ fn serve_udp(args: &[String]) -> i32 {
     let mut rest_secret: Option<String> = None;
     let mut burn_tickets: Vec<String> = Vec::new();
     let mut total_quota: Option<usize> = None;
+    let mut state_file: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -408,6 +442,7 @@ fn serve_udp(args: &[String]) -> i32 {
             "--rest-secret" => rest_secret = it.next().cloned(),
             "--ticket" => burn_tickets.push(it.next().cloned().unwrap_or_default()),
             "--total-quota" => total_quota = it.next().and_then(|v| v.parse().ok()),
+            "--state-file" => state_file = it.next().cloned(),
             _ => {
                 eprintln!("unknown serve-udp arg: {a}");
                 return 2;
@@ -441,6 +476,10 @@ fn serve_udp(args: &[String]) -> i32 {
         creds.insert(u, p);
         server = server.with_auth("turn-dag", creds);
     }
+    let server = match restore_wire_state(server, &state_file, "serve-udp") {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
     let mut live = match turn_dag_turn::live::LiveUdpTurnServer::bind(sock_addr, server) {
         Ok(l) => l,
         Err(e) => {
@@ -454,10 +493,17 @@ fn serve_udp(args: &[String]) -> i32 {
         live.allocation_count()
     );
     // Serve until killed (Ctrl-C / SIGTERM). UDP only; no kernel TCP.
+    let mut last_save = std::time::Instant::now();
     loop {
         if let Err(e) = live.serve_once() {
             eprintln!("serve error: {e}");
             return 1;
+        }
+        if let Some(path) = &state_file {
+            if last_save.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = live.save_state_file(std::path::Path::new(path));
+                last_save = std::time::Instant::now();
+            }
         }
     }
 }
@@ -490,6 +536,7 @@ fn serve_tcp_inner(args: &[String], plain: bool) -> i32 {
     let mut rest_secret: Option<String> = None;
     let mut burn_tickets: Vec<String> = Vec::new();
     let mut allow_peers: Vec<String> = Vec::new();
+    let mut state_file: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -503,6 +550,7 @@ fn serve_tcp_inner(args: &[String], plain: bool) -> i32 {
             "--pass" => pass = it.next().cloned(),
             "--rest-secret" => rest_secret = it.next().cloned(),
             "--ticket" => burn_tickets.push(it.next().cloned().unwrap_or_default()),
+            "--state-file" => state_file = it.next().cloned(),
             _ => {
                 eprintln!("unknown {label} arg: {a}");
                 return 2;
@@ -568,6 +616,10 @@ fn serve_tcp_inner(args: &[String], plain: bool) -> i32 {
         let ips: Vec<IpAddr> = allow_peers.iter().filter_map(|v| v.parse().ok()).collect();
         server = server.with_allowed_peers(ips);
     }
+    let server = match restore_wire_state(server, &state_file, label) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
     let bound = match config {
         Some(cfg) => {
             turn_dag_turn::live::LiveTlsTurnServer::bind_tun(&tun, smol_ip, 24, cfg, server, port)
@@ -590,12 +642,35 @@ fn serve_tcp_inner(args: &[String], plain: bool) -> i32 {
         "turn-{} listening tun={tun} ip={ip} port={port}",
         if plain { "tcp" } else { "tls" }
     );
+    let mut last_save = std::time::Instant::now();
     loop {
         if let Err(e) = live.serve_once() {
             eprintln!("{label} error: {e}");
             return 1;
         }
+        if let Some(path) = &state_file {
+            if last_save.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = live.save_state_file(std::path::Path::new(path));
+                last_save = std::time::Instant::now();
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Insert `checkpointSigner` into a rendezvous descriptor JSON
+/// object (the vendored descriptor is a flat JSON object; browsers
+/// ignore unknown fields when dialing).
+fn descriptor_with_signer(descriptor_json: &str, signer_hex: &str) -> Result<String, String> {
+    let trimmed = descriptor_json.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| "descriptor is not a JSON object".to_string())?;
+    if inner.trim().is_empty() {
+        Ok(format!("{{\"checkpointSigner\":\"{signer_hex}\"}}"))
+    } else {
+        Ok(format!("{{\"checkpointSigner\":\"{signer_hex}\",{inner}}}"))
     }
 }
 
@@ -615,6 +690,7 @@ fn serve_grpc(args: &[String]) -> i32 {
     let mut checkpoint_seed_file: Option<String> = None;
     let mut checkpoint_out: Option<String> = None;
     let mut checkpoint_interval_secs: u64 = 5;
+    let mut state_file: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -635,6 +711,7 @@ fn serve_grpc(args: &[String]) -> i32 {
             "--pass" => pass = it.next().cloned(),
             "--rest-secret" => rest_secret = it.next().cloned(),
             "--ticket" => burn_tickets.push(it.next().cloned().unwrap_or_default()),
+            "--state-file" => state_file = it.next().cloned(),
             _ => {
                 eprintln!("unknown serve-grpc arg: {a}");
                 return 2;
@@ -711,19 +788,37 @@ fn serve_grpc(args: &[String]) -> i32 {
     if let Some(out_path) = checkpoint_out.clone() {
         let broker_for_checkpoint = event_broker.clone();
         let signer_for_checkpoint = checkpoint_signer.clone();
-        std::thread::spawn(move || loop {
-            match broker_for_checkpoint.signed_checkpoint(&signer_for_checkpoint) {
-                Ok(bytes) => {
-                    let tmp = format!("{out_path}.tmp");
-                    if std::fs::write(&tmp, &bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp, &out_path);
+        std::thread::spawn(move || {
+            let mut history_seq: Option<u64> = None;
+            loop {
+                match broker_for_checkpoint.signed_checkpoint(&signer_for_checkpoint) {
+                    Ok(bytes) => {
+                        let tmp = format!("{out_path}.tmp");
+                        if std::fs::write(&tmp, &bytes).is_ok() {
+                            let _ = std::fs::rename(&tmp, &out_path);
+                        }
+                        // Audit history: one immutable file per new
+                        // branch-head sequence, next to the latest file.
+                        let seq = broker_for_checkpoint.stats().last_seq;
+                        if history_seq != Some(seq) {
+                            let dir = std::path::Path::new(&out_path)
+                                .parent()
+                                .map(|p| p.join("history"))
+                                .unwrap_or_else(|| std::path::PathBuf::from("history"));
+                            if std::fs::create_dir_all(&dir).is_ok() {
+                                let file = dir.join(format!("checkpoint-{seq:020}.cbor"));
+                                if !file.exists() && std::fs::write(&file, &bytes).is_ok() {
+                                    history_seq = Some(seq);
+                                }
+                            }
+                        }
                     }
+                    Err(e) => eprintln!("checkpoint write failed: {e}"),
                 }
-                Err(e) => eprintln!("checkpoint write failed: {e}"),
+                std::thread::sleep(std::time::Duration::from_secs(
+                    checkpoint_interval_secs.max(1),
+                ));
             }
-            std::thread::sleep(std::time::Duration::from_secs(
-                checkpoint_interval_secs.max(1),
-            ));
         });
     }
     let event_stats = event_broker.stats();
@@ -744,7 +839,18 @@ fn serve_grpc(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let descriptor = grpc_listener.descriptor(&host_ip).to_json();
+    // Bundle the checkpoint signer pin into the descriptor so
+    // browser subscribers get their trust anchor from the same
+    // file as the rendezvous endpoint (no log scraping).
+    let signer_hex = hex(&checkpoint_signer.address().0);
+    let descriptor =
+        match descriptor_with_signer(&grpc_listener.descriptor(&host_ip).to_json(), &signer_hex) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("descriptor signer pin: {e}");
+                return 1;
+            }
+        };
     println!("grpc-rendezvous descriptor={descriptor}");
     println!("grpc-turn url=turn:{ip}:{turn_port}?transport=tcp");
     if let Some(path) = &descriptor_out {
@@ -754,7 +860,8 @@ fn serve_grpc(args: &[String]) -> i32 {
         }
     }
     let mut server = turn_dag_turn::wire::TurnServer::new(relay_ip)
-        .with_dedicated_upstream(std::net::SocketAddr::new(host_addr, grpc_port));
+        .with_dedicated_upstream(std::net::SocketAddr::new(host_addr, grpc_port))
+        .with_session_chain(&turn_dag_turn::AllocationPolicy::default());
     if let Some(hex_secret) = &rest_secret {
         server = server.with_rest_auth(hex_decode(hex_secret).unwrap_or_default());
         if !burn_tickets.is_empty() {
@@ -765,6 +872,10 @@ fn serve_grpc(args: &[String]) -> i32 {
         creds.insert(u.clone(), p.clone());
         server = server.with_auth("turn-dag", creds);
     }
+    let server = match restore_wire_state(server, &state_file, "serve-grpc") {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
     let mut live = match turn_dag_turn::live::LiveTlsTurnServer::bind_tun_plain(
         &tun, smol_ip, 24, server, turn_port,
     ) {
@@ -783,10 +894,17 @@ fn serve_grpc(args: &[String]) -> i32 {
     println!(
         "serve-grpc listening turn-tcp {ip}:{turn_port} dedicated-upstream {host_ip}:{grpc_port}"
     );
+    let mut last_save = std::time::Instant::now();
     loop {
         if let Err(e) = live.serve_once() {
             eprintln!("serve-grpc turn error: {e}");
             return 1;
+        }
+        if let Some(path) = &state_file {
+            if last_save.elapsed() >= std::time::Duration::from_secs(5) {
+                let _ = live.save_state_file(std::path::Path::new(path));
+                last_save = std::time::Instant::now();
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }

@@ -1,0 +1,38 @@
+# Publish the fleet node image to GHCR with a digest pin.
+# Thin wrapper only: the image itself is the Dockerfile `run` target.
+# Fleet hosts roll out the printed digest via deploy/rollout.sh:
+#   ./rollout.sh ghcr.io/browser-grpc/turn-dag-node@sha256:<digest>
+name: publish-image
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}-node"
+          TAG="$IMAGE:${GITHUB_SHA::7}"
+          docker build --target run -t "$TAG" .
+          docker push "$TAG"
+          DIGEST="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
+          echo "Pushed $TAG"
+          echo "Digest pin for deploy/rollout.sh: $IMAGE@$DIGEST"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          {
+            echo "## turn-dag-node image"
+            echo "- Tag: \`$TAG\`"
+            echo "- Rollout pin: \`$IMAGE@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -12,7 +12,7 @@ STATE="${TURNDAG_STATE:-/var/lib/turn-dag}"
 TUN="${TURNDAG_TUN:-turndag1}"
 TURN_IP="${TURNDAG_TURN_IP:-10.99.1.1}"
 HOST_IP="${TURNDAG_HOST_IP:-10.99.1.2}"
-mkdir -p "$STATE/event-log" "$STATE/checkpoints" "$STATE/descriptor" "$STATE/secrets"
+mkdir -p "$STATE/ledger" "$STATE/event-log" "$STATE/checkpoints" "$STATE/descriptor" "$STATE/secrets"
 # Host address on the TUN device: serve-grpc binds the TUN itself, but
 # the embedded rendezvous listener is advertised at HOST_IP, so the
 # kernel needs that address on the interface (idempotent).
@@ -27,4 +27,5 @@ exec turn-dag-node serve-grpc \
   --checkpoint-seed-file "$STATE/checkpoints/checkpoint-seed.hex" \
   --checkpoint-out "$STATE/checkpoints/checkpoint.cbor" \
   --checkpoint-interval-secs "${TURNDAG_CHECKPOINT_INTERVAL_SECS:-5}" \
+  --state-file "$STATE/ledger/wire-state.cbor" \
   --user "${TURN_USER:-turn-dag}" --pass "${TURN_PASS:?set TURN_PASS in deploy/.env}"

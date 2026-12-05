@@ -896,6 +896,48 @@ impl SessionChainKeeper {
     pub fn forget(&mut self, ticket_id: &str) {
         self.sessions.remove(ticket_id);
     }
+
+    /// Export every session (for issuer/wire state persistence).
+    pub fn export_sessions(&self) -> Vec<ChainSession> {
+        let mut out: Vec<ChainSession> = self
+            .sessions
+            .iter()
+            .map(|(ticket, s)| ChainSession {
+                ticket: ticket.clone(),
+                head: s.head,
+                links: s.links,
+                last_link_at: s.last_link_at,
+            })
+            .collect();
+        out.sort_by(|a, b| a.ticket.cmp(&b.ticket));
+        out
+    }
+
+    /// Replace all sessions with previously exported ones.
+    pub fn restore_sessions(&mut self, sessions: Vec<ChainSession>) {
+        self.sessions = sessions
+            .into_iter()
+            .map(|s| {
+                (
+                    s.ticket,
+                    SessionState {
+                        head: s.head,
+                        links: s.links,
+                        last_link_at: s.last_link_at,
+                    },
+                )
+            })
+            .collect();
+    }
+}
+
+/// One exported session-chain record (see `SessionChainKeeper`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainSession {
+    pub ticket: String,
+    pub head: [u8; 32],
+    pub links: u64,
+    pub last_link_at: u64,
 }
 
 #[cfg(test)]

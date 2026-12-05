@@ -479,6 +479,26 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   `serve-*` wire processes saving/restoring issuer state on a
   timer, checkpoint history, registry-published digest images,
   multi-host control plane.
+- **Enforcement + distribution wiring (all five)**: (1)
+  `SessionChainKeeper` is enforced on the wire server
+  (`TurnServer::with_session_chain`, opt-in; `serve-grpc` enables
+  it): ticketed allocations register at Allocate, Refresh past
+  the freshness interval (30 s) needs the next sequential link in
+  the `SESSION_CHAIN_LINK` (0x8023) attribute — wrong/replayed
+  links and stale plain Refreshes get 403, Refresh-0 forgets.
+  (2) `serve-udp|serve-tcp|serve-tls|serve-grpc --state-file`
+  restores `WireServerState` (allocations, burn-ticket registry,
+  chain sessions; CBOR via `export_state/restore_state`) and the
+  live servers save it every 5 s; fleet passes
+  `state/ledger/wire-state.cbor`. (3) `.github/workflows/
+  publish-image.yml` pushes `ghcr.io/browser-grpc/turn-dag-node`
+  (run target) on main and prints the `@sha256:` rollout pin.
+  (4) `serve-grpc` bundles `checkpointSigner` into the
+  descriptor; the browser checkpoint test derives its pin from
+  the descriptor (env is fallback only). (5) Checkpoint history
+  (`history/checkpoint-<seq>.cbor`, immutable per new head) and
+  `deploy/control.sh` (inventory-driven staged status/pins/
+  rollout over ssh, health-gated, stops on first failure).
 - Browser coverage does this over TURN/TCP only: tag-filtered live
   delivery (`o1`, noise on another topic, `o2`) and a fresh
   subscription replaying `o1,o2` from git before receiving live

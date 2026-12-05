@@ -1,0 +1,8 @@
+# Fleet inventory for deploy/control.sh — one node per line:
+#   <name> <ssh-target> <checkpoint-signer-pin-or-dash>
+# Copy to fleet.inventory and fill in. The signer pin is the
+# checkpointSigner bundled in each node's descriptor (40 hex chars);
+# record it at onboarding so subscribers can pin it out of band.
+# Lines starting with # and blank lines are ignored.
+node-a deploy@turn-a.example.com -
+node-b deploy@turn-b.example.com -
