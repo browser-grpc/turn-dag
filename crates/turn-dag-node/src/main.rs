@@ -44,6 +44,9 @@ fn main() {
     if cmd == "keygen" {
         std::process::exit(keygen(&args[2..]));
     }
+    if cmd == "beacon-show" {
+        std::process::exit(beacon_show(&args[2..]));
+    }
     if cmd == "backup" {
         std::process::exit(backup(&args[2..]));
     }
@@ -674,6 +677,41 @@ fn descriptor_with_signer(descriptor_json: &str, signer_hex: &str) -> Result<Str
     }
 }
 
+/// `beacon-show --file F`: verify a signed load beacon and print
+/// it as JSON (used by deploy/control.sh index aggregation).
+fn beacon_show(args: &[String]) -> i32 {
+    let Some(path) = arg_val(args, "--file") else {
+        eprintln!("beacon-show needs --file F");
+        return 2;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("beacon-show read {path}: {e}");
+            return 1;
+        }
+    };
+    let beacon = match turn_dag_node::LoadBeacon::from_cbor(&bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("beacon-show decode: {e}");
+            return 1;
+        }
+    };
+    if !beacon.verify() {
+        eprintln!("beacon-show: signature INVALID");
+        return 1;
+    }
+    println!(
+        "{{\"signer\":\"{}\",\"activeAllocations\":{},\"totalQuota\":{},\"ts\":{},\"verified\":true}}",
+        hex(&beacon.signer.0),
+        beacon.active_allocations,
+        beacon.total_quota,
+        beacon.ts
+    );
+    0
+}
+
 fn serve_grpc(args: &[String]) -> i32 {
     let mut tun = "turndag1".to_string();
     let mut ip = "10.99.1.1".to_string();
@@ -691,6 +729,9 @@ fn serve_grpc(args: &[String]) -> i32 {
     let mut checkpoint_out: Option<String> = None;
     let mut checkpoint_interval_secs: u64 = 5;
     let mut state_file: Option<String> = None;
+    let mut beacon_out: Option<String> = None;
+    let mut beacon_interval_secs: u64 = 5;
+    let mut checkpoint_history_max: u64 = 100;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -706,6 +747,13 @@ fn serve_grpc(args: &[String]) -> i32 {
             "--checkpoint-out" => checkpoint_out = it.next().cloned(),
             "--checkpoint-interval-secs" => {
                 checkpoint_interval_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5)
+            }
+            "--checkpoint-history-max" => {
+                checkpoint_history_max = it.next().and_then(|v| v.parse().ok()).unwrap_or(100)
+            }
+            "--beacon-out" => beacon_out = it.next().cloned(),
+            "--beacon-interval-secs" => {
+                beacon_interval_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5)
             }
             "--user" => user = it.next().cloned(),
             "--pass" => pass = it.next().cloned(),
@@ -810,6 +858,26 @@ fn serve_grpc(args: &[String]) -> i32 {
                                 if !file.exists() && std::fs::write(&file, &bytes).is_ok() {
                                     history_seq = Some(seq);
                                 }
+                                // Prune: keep the newest N history files.
+                                if checkpoint_history_max > 0 {
+                                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                                        let mut files: Vec<std::path::PathBuf> = rd
+                                            .filter_map(|e| e.ok().map(|e| e.path()))
+                                            .filter(|p| {
+                                                p.file_name()
+                                                    .map(|n| {
+                                                        n.to_string_lossy()
+                                                            .starts_with("checkpoint-")
+                                                    })
+                                                    .unwrap_or(false)
+                                            })
+                                            .collect();
+                                        files.sort();
+                                        while files.len() > checkpoint_history_max as usize {
+                                            let _ = std::fs::remove_file(files.remove(0));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -887,6 +955,27 @@ fn serve_grpc(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // Signed load beacon: the operator/checkpoint signer attests
+    // the live allocation count for node-index aggregation.
+    if let Some(beacon_path) = beacon_out.clone() {
+        let counter = live.allocation_counter();
+        let signer_for_beacon = checkpoint_signer.clone();
+        let total_quota = 200u64;
+        std::thread::spawn(move || loop {
+            let beacon = turn_dag_node::LoadBeacon::sign(
+                &signer_for_beacon,
+                counter.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                total_quota,
+                now_secs(),
+            );
+            let tmp = format!("{beacon_path}.tmp");
+            if std::fs::write(&tmp, beacon.to_cbor()).is_ok() {
+                let _ = std::fs::rename(&tmp, &beacon_path);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(beacon_interval_secs.max(1)));
+        });
+        println!("load beacon: writing signed beacon every {beacon_interval_secs}s");
+    }
     // Keep the gRPC listener and its git-backed broker alive for
     // the process lifetime (service handlers also hold broker Arcs).
     let _grpc_listener = grpc_listener;

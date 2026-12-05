@@ -239,6 +239,114 @@ impl Node {
     }
 }
 
+/// Signed load beacon: a node's attributable statement of its
+/// current allocation load, for node-index aggregation. It is a
+/// hint, not an admission input — the signer can lie, but then it
+/// is attributable and de-listable; clients still probe before
+/// committing a burn. Signed with the node's checkpoint/operator
+/// key (same trust anchor as branch checkpoints).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadBeacon {
+    pub signer: PqAddress,
+    pub signer_pubkey: Vec<u8>,
+    pub active_allocations: u64,
+    pub total_quota: u64,
+    pub ts: u64,
+    pub sig: Vec<u8>,
+}
+
+fn beacon_sign_bytes(signer: &PqAddress, active: u64, total: u64, ts: u64) -> Vec<u8> {
+    let mut b = b"turn-load-beacon-v1|".to_vec();
+    b.extend_from_slice(&signer.0);
+    b.extend_from_slice(format!("|{active}|{total}|{ts}").as_bytes());
+    b
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LoadBeaconWire {
+    signer: serde_bytes::ByteArray<20>,
+    signer_pubkey: serde_bytes::ByteBuf,
+    active_allocations: u64,
+    total_quota: u64,
+    ts: u64,
+    sig: serde_bytes::ByteBuf,
+}
+
+impl LoadBeacon {
+    /// Sign a fresh beacon with the operator wallet.
+    pub fn sign(
+        signer_wallet: &HotWallet,
+        active_allocations: u64,
+        total_quota: u64,
+        ts: u64,
+    ) -> Self {
+        let signer = signer_wallet.address();
+        let sig = signer_wallet.sign(&beacon_sign_bytes(
+            &signer,
+            active_allocations,
+            total_quota,
+            ts,
+        ));
+        Self {
+            signer,
+            signer_pubkey: signer_wallet.public_key().to_vec(),
+            active_allocations,
+            total_quota,
+            ts,
+            sig,
+        }
+    }
+
+    /// Verify the signature and that the pubkey derives the
+    /// claimed signer address.
+    pub fn verify(&self) -> bool {
+        PqAddress::from_pubkey(&self.signer_pubkey) == self.signer
+            && HotWallet::verify(
+                &self.signer_pubkey,
+                &beacon_sign_bytes(
+                    &self.signer,
+                    self.active_allocations,
+                    self.total_quota,
+                    self.ts,
+                ),
+                &self.sig,
+            )
+    }
+
+    /// Fresh enough to use as a selection hint at time `now`.
+    pub fn is_fresh(&self, now: u64, max_age_secs: u64) -> bool {
+        now.saturating_sub(self.ts) <= max_age_secs && self.ts <= now.saturating_add(300)
+    }
+
+    /// Canonical CBOR encoding (byte strings).
+    pub fn to_cbor(&self) -> Vec<u8> {
+        let wire = LoadBeaconWire {
+            signer: serde_bytes::ByteArray::from(self.signer.0),
+            signer_pubkey: serde_bytes::ByteBuf::from(self.signer_pubkey.clone()),
+            active_allocations: self.active_allocations,
+            total_quota: self.total_quota,
+            ts: self.ts,
+            sig: serde_bytes::ByteBuf::from(self.sig.clone()),
+        };
+        let mut out = Vec::new();
+        ciborium::into_writer(&wire, &mut out).expect("CBOR encoding of a beacon cannot fail");
+        out
+    }
+
+    /// Decode a CBOR beacon; errors on malformed input.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, String> {
+        let w: LoadBeaconWire = ciborium::from_reader(bytes).map_err(|e| e.to_string())?;
+        Ok(Self {
+            signer: PqAddress(w.signer.into_array()),
+            signer_pubkey: w.signer_pubkey.into_vec(),
+            active_allocations: w.active_allocations,
+            total_quota: w.total_quota,
+            ts: w.ts,
+            sig: w.sig.into_vec(),
+        })
+    }
+}
+
 /// Burn checker backed by this node's own ledger (the origin's
 /// serial record is the confirmation; there is no voting weight).
 pub struct LedgerBurnConfirmation<'a>(pub &'a Ledger);
@@ -334,6 +442,27 @@ pub fn mint_one(
 mod tests {
     use super::*;
     use turn_dag_turn::Transport;
+
+    #[test]
+    fn load_beacon_signs_verifies_and_detects_tamper() {
+        let operator = wallet(31);
+        let beacon = LoadBeacon::sign(&operator, 7, 200, 1_700_000_000);
+        assert!(beacon.verify());
+        assert_eq!(beacon.signer, operator.address());
+        let back = LoadBeacon::from_cbor(&beacon.to_cbor()).unwrap();
+        assert_eq!(back, beacon);
+        assert!(back.is_fresh(1_700_000_030, 60));
+        assert!(!back.is_fresh(1_700_000_300, 60));
+        // Lying about load breaks the signature (attributable hint).
+        let mut lying = beacon.clone();
+        lying.active_allocations = 0;
+        assert!(!lying.verify());
+        // Another wallet's beacon does not verify under this signer.
+        let mut swapped = beacon.clone();
+        swapped.signer_pubkey = wallet(32).public_key().to_vec();
+        assert!(!swapped.verify());
+        assert!(LoadBeacon::from_cbor(b"junk").is_err());
+    }
 
     #[test]
     fn helpers_are_deterministic() {

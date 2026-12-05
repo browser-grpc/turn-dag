@@ -52,6 +52,27 @@ const record = (name, status, detail) => {
 const recordNet = (name, ok, detail, failDetail) =>
   ok ? record(name, 'PASS', detail) : record(name, REQUIRE ? 'FAIL' : 'SKIP', failDetail || detail);
 
+// Node-index selection (pure logic; exercises web/node-index.js).
+try {
+  const { selectNode } = await import(path.join(root, 'web/node-index.js'));
+  const now = 1_700_000_000;
+  const idx = {
+    generatedAt: now,
+    nodes: [
+      { name: 'busy', descriptor: { checkpointSigner: 'aa'.repeat(20) }, beacon: { verified: true, signer: 'a', activeAllocations: 190, totalQuota: 200, ts: now } },
+      { name: 'idle', descriptor: { checkpointSigner: 'bb'.repeat(20) }, beacon: { verified: true, signer: 'b', activeAllocations: 5, totalQuota: 200, ts: now } },
+      { name: 'full', descriptor: { checkpointSigner: 'cc'.repeat(20) }, beacon: { verified: true, signer: 'c', activeAllocations: 200, totalQuota: 200, ts: now } },
+      { name: 'stale', descriptor: { checkpointSigner: 'dd'.repeat(20) }, beacon: { verified: true, signer: 'd', activeAllocations: 0, totalQuota: 200, ts: now - 3600 } },
+      { name: 'forged', descriptor: { checkpointSigner: 'ee'.repeat(20) }, beacon: { verified: false, signer: 'e', activeAllocations: 0, totalQuota: 200, ts: now } },
+    ],
+  };
+  const picked = selectNode(idx, now);
+  const ok = picked?.name === 'idle' && selectNode({ nodes: idx.nodes.slice(2) }, now) === null;
+  record('node-index:select-least-loaded', ok ? 'PASS' : 'FAIL', `picked=${picked?.name} full/stale/forged excluded`);
+} catch (e) {
+  record('node-index:select-least-loaded', 'FAIL', String(e).slice(0, 200));
+}
+
 import fs from 'node:fs';
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.wasm': 'application/wasm' };
 const pageServer = http.createServer((req, res) => {

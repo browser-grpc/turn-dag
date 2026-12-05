@@ -811,6 +811,10 @@ impl TurnServer {
         // dbg counter
         self.allocations.len()
     }
+    /// Configured total quota (max concurrent allocations).
+    pub fn max_allocations(&self) -> usize {
+        self.max_allocations
+    }
     pub fn handle(&mut self, data: &[u8], src: SocketAddr, now: u64) -> HandleOutcome {
         // ChannelData (top bits 01) is not STUN-framed.
         if data.len() >= 4 && (data[0] >> 6) == 0b01 {

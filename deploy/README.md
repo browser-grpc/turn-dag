@@ -61,15 +61,30 @@ sequence survive an image change.
 `deploy/control.sh` with `deploy/fleet.inventory` (copy
 `fleet.inventory.example`): `status` (per-host health + signer
 pin, read from the descriptor's bundled `checkpointSigner`),
-`pins` (live pins to record in the inventory), and staged
-`rollout IMAGE[@digest]` — host-by-host, health-gated, stops at
-the first failure. Images are published to GHCR by the
-`publish-image` workflow with the digest printed for pinning.
+`pins` (live pins; `--write` syncs the inventory, backup kept),
+`index [OUT]` (aggregate descriptors + *verified* signed load
+beacons into `fleet-index.json` for browser selection), and
+staged `rollout IMAGE[@digest]` — host-by-host, health-gated,
+stops at the first failure. Images are published to GHCR by the
+`publish-image` workflow as a multi-arch (amd64+arm64) manifest
+list with the digest printed for pinning. A signed load beacon
+(`state/descriptor/beacon.cbor`, written every 5 s by
+`serve-grpc --beacon-out`) attests the live allocation count
+under the checkpoint signer key; check it with
+`turn-dag-node beacon-show --file …`. `web/node-index.js`
+`selectNode()` picks the least-loaded fresh, verified,
+non-full node; the caller still probes before burning.
+`deploy/rehearse-two-host.sh` rehearses two independent nodes
+locally (separate TUN subnets, distinct signers, verified
+beacons, index selection).
 
 ## Production follow-ups
 
-- Nothing structural remains from the Tier-1 list. Next growth:
-  browser clients presenting session-chain links natively (the
-  wire attribute exists; dc-webrtc Refresh does not send it yet),
-  checkpoint-history pruning policy, and control-plane inventory
-  auto-sync from `control.sh pins`.
+- Nothing structural remains from the Tier-1 list. Known limits:
+  browser clients cannot present session-chain links (the
+  browser ICE stack owns Refresh and cannot add attributes), so
+  chain enforcement applies to ticketed native sessions while
+  browser sessions rely on 120 s expiry + restartIce re-allocation;
+  checkpoint history keeps the newest 100 heads by default
+  (`--checkpoint-history-max`), and the two-host rehearsal is a
+  same-machine stand-in, not a cross-machine run.

@@ -308,6 +308,9 @@ pub struct LiveTlsTurnServer<D: Device> {
     /// Per-allocation smoltcp UDP relay sockets (external peers).
     relay_sockets: std::collections::HashMap<SocketAddr, smoltcp::iface::SocketHandle>,
     now_ms: i64,
+    /// Live allocation count, shared so other threads (e.g. the
+    /// load-beacon writer) can read it without owning the server.
+    alloc_counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<D: Device> LiveTlsTurnServer<D> {
@@ -318,6 +321,11 @@ impl<D: Device> LiveTlsTurnServer<D> {
             .export_state()
             .save_file(path)
             .map_err(io::Error::other)
+    }
+
+    /// Shared live allocation count (for load beacons/metrics).
+    pub fn allocation_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.alloc_counter.clone()
     }
 
     pub fn new(
@@ -336,6 +344,7 @@ impl<D: Device> LiveTlsTurnServer<D> {
             conns: Vec::new(),
             relay_sockets: Default::default(),
             now_ms: 0,
+            alloc_counter: Default::default(),
         };
         // A pool of listening sockets: one smoltcp listener captures
         // a single SYN, so simultaneous connects would otherwise RST.
@@ -362,6 +371,7 @@ impl<D: Device> LiveTlsTurnServer<D> {
             conns: Vec::new(),
             relay_sockets: Default::default(),
             now_ms: 0,
+            alloc_counter: Default::default(),
         };
         for _ in 0..4 {
             let h = srv.stack.add_tcp_socket();
@@ -415,6 +425,10 @@ impl<D: Device> LiveTlsTurnServer<D> {
     /// One service round: poll the stack, accept new TLS connections,
     /// pump ciphertext/plaintext both ways. Ok(false) when idle.
     pub fn serve_once(&mut self) -> io::Result<bool> {
+        self.alloc_counter.store(
+            self.turn.allocation_count(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.now_ms += 5;
         let now = self.now_ms;
         self.stack.poll(now);

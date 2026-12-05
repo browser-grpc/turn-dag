@@ -396,8 +396,8 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   Suite: `tcp:dedicated-upstream-only`, `*:turn-tcp-gather`,
   `grpc:{firefox,chromium,webkit}-echo-over-turn-tcp`
   (all pass, selected pair `relay/host`).
-- Suite total is now 68 passed / 3 skipped (Firefox + WebKit
-  turns and fresh-context); cargo runs 156 tests including the
+- Suite total is now 69 passed / 3 skipped (Firefox + WebKit
+  turns and fresh-context); cargo runs 162 tests including the
   vendored crates' unit tests (path deps under the workspace
   root are auto-members; their sources carry crate-level lint
   allowances since upstream's clippy baseline differs).
@@ -499,6 +499,23 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   (`history/checkpoint-<seq>.cbor`, immutable per new head) and
   `deploy/control.sh` (inventory-driven staged status/pins/
   rollout over ssh, health-gated, stops on first failure).
+- **Scaling wiring**: `publish-image` now builds multi-arch
+  (amd64+arm64 buildx manifest list, one digest). Signed load
+  beacons (`LoadBeacon` in turn-dag-node: ML-DSA-signed active/
+  total/ts, CBOR; `serve-grpc --beacon-out` writes every 5 s
+  from the live allocation counter; `beacon-show` verifies and
+  prints JSON) feed `control.sh index`, which aggregates
+  descriptors + verified beacons into `fleet-index.json`.
+  `web/node-index.js selectNode()` picks the least-loaded
+  fresh/verified/non-full node (suite: `node-index:select-
+  least-loaded`). `pins --write` syncs inventory signers.
+  Checkpoint history prunes to `--checkpoint-history-max`
+  (default 100). `deploy/rehearse-two-host.sh` PASS: two
+  loopback nodes (turndag1/2, distinct signers, verified
+  beacons, index selection, cleaned up). Browsers cannot send
+  chain links (browser ICE owns Refresh), so chain enforcement
+  targets ticketed native sessions; browsers rely on 120 s
+  expiry + restartIce.
 - Browser coverage does this over TURN/TCP only: tag-filtered live
   delivery (`o1`, noise on another topic, `o2`) and a fresh
   subscription replaying `o1,o2` from git before receiving live
