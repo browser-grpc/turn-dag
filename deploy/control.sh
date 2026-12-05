@@ -63,6 +63,8 @@ cmd_index() {
       "cd $REMOTE_DIR && docker compose run --rm -T turn-dag-node beacon-show --file /var/lib/turn-dag/descriptor/beacon.cbor" \
       > "$tmpdir/$name-beacon.json" 2>/dev/null \
       || echo "null" > "$tmpdir/$name-beacon.json"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" \
+      "grep -E '^TURNDAG_TURN_(IP|PORT)=' $REMOTE_DIR/.env" > "$tmpdir/$name-turn.txt" 2>/dev/null || true
     echo "$name" >> "$tmpdir/names.txt"
   done
   python3 - "$tmpdir" "$out" <<'PYEOF'
@@ -78,11 +80,37 @@ for name in (tmp / "names.txt").read_text().split():
         beacon = json.loads((tmp / f"{name}-beacon.json").read_text())
     except Exception:
         beacon = None
-    nodes.append({"name": name, "descriptor": descriptor, "beacon": beacon})
+    turn = {}
+    try:
+        for line in (tmp / f"{name}-turn.txt").read_text().splitlines():
+            k, _, v = line.partition("=")
+            turn[k.strip()] = v.strip()
+    except Exception:
+        pass
+    turn_url = None
+    if turn.get("TURNDAG_TURN_IP"):
+        turn_url = f"turn:{turn['TURNDAG_TURN_IP']}:{turn.get('TURNDAG_TURN_PORT', '3478')}?transport=tcp"
+    node = {"name": name, "descriptor": descriptor, "beacon": beacon, "turnUrl": turn_url}
+    # Quarantine: a verified beacon signed by a key the descriptor
+    # does not pin means the node (or its index data) is lying.
+    pin = (descriptor or {}).get("beaconSigner") or (descriptor or {}).get("checkpointSigner")
+    if beacon and pin and beacon.get("signer") != pin:
+        node["quarantined"] = True
+    nodes.append(node)
 pathlib.Path(out).write_text(json.dumps({"generatedAt": int(time.time()), "nodes": nodes}, indent=2) + "\n")
 print(f"control: wrote {out} with {len(nodes)} node(s)")
 PYEOF
   rm -rf "$tmpdir"
+  # Optional signing: with INDEX_SIGN_IMAGE + INDEX_SIGN_SEED_FILE
+  # (operator seed on this host), emit fleet-index.json.cbor next
+  # to the JSON, signed by the control-plane key.
+  if [ -n "${INDEX_SIGN_IMAGE:-}" ] && [ -n "${INDEX_SIGN_SEED_FILE:-}" ]; then
+    outdir="$(cd "$(dirname "$out")" && pwd)"
+    docker run --rm -v "$outdir:/out" -v "$INDEX_SIGN_SEED_FILE:/seed:ro" \
+      "$INDEX_SIGN_IMAGE" index-sign --index "/out/$(basename "$out")" \
+      --seed-file /seed --out "/out/$(basename "$out").cbor"
+    echo "control: signed index written to $out.cbor"
+  fi
 }
 
 cmd_rollout() {

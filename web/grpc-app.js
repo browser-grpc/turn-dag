@@ -7,7 +7,8 @@ import { EchoRequest } from '/grpc-vendor/examples/echo_pb.js';
 import { EchoClient } from '/grpc-vendor/examples/echo_grpc_dc.js';
 import { EventBusClient, publishEvent, subscribeEvents, tagString } from '/grpc-vendor/src/eventbus.js';
 import { registerPasskey, unlockWalletWithPasskey, deriveKeysFromSeed, hexToBytes } from './wallet.js';
-import { createEphemeralSigner, signEventEnvelope, verifyBranchCheckpoint, verifySignedEvent } from './signed-pubsub.js';
+import { createEphemeralSigner, signEventEnvelope, verifyBranchCheckpoint, verifySignedEvent, verifySignedIndex } from './signed-pubsub.js';
+import { rankNodes } from './node-index.js';
 import { Tag } from '/grpc-vendor/src/events_pb.js';
 
 async function pairType(pc) {
@@ -62,6 +63,45 @@ function unwrapEvent(event) {
 
 window.__verifyBranchCheckpoint = (bytes, expectedSignerHex) =>
   verifyBranchCheckpoint(Uint8Array.from(bytes), expectedSignerHex);
+window.__verifySignedIndex = (bytes, expectedSignerHex) =>
+  verifySignedIndex(Uint8Array.from(bytes), expectedSignerHex);
+
+// Dial Echo through the fleet node index: rank verified-beacon
+// nodes (least loaded first), probe each by actually dialing,
+// and fall back to the next candidate on failure. The returned
+// `node`/`tried` show where the session landed and what was
+// skipped; selection alone never commits the caller to a node.
+window.__grpcEchoViaIndex = async (index, defaultTurnUrl, username, credential, message, nowSecs, timeoutMs = 8000) => {
+  const now = typeof nowSecs === 'number' ? nowSecs : Math.floor(Date.now() / 1000);
+  const candidates = rankNodes(index, now);
+  const tried = [];
+  let lastError = null;
+  for (const node of candidates) {
+    tried.push(node.name);
+    try {
+      const channel = await rendezvousChannel(node.descriptor, {
+        iceServers: [{ urls: node.turnUrl || defaultTurnUrl, username, credential }],
+        iceTransportPolicy: 'relay',
+        timeoutMs,
+      });
+      try {
+        const client = new EchoClient(channel);
+        const resp = await client.unary(new EchoRequest({ message, count: 0 }));
+        return {
+          message: resp.message,
+          node: node.name,
+          tried,
+          pairType: await pairType(channel.peerConnection),
+        };
+      } finally {
+        channel.closeRendezvous();
+      }
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw new Error(`no index node reachable (tried=${tried.join(',') || 'none'}): ${lastError?.message || 'no candidates'}`);
+};
 window.__grpcUseDemoWallet = (seedHex) => {
   signingWallet = deriveKeysFromSeed(hexToBytes(seedHex));
   signingWallet.seedSource = 'demo-seed-test-only';

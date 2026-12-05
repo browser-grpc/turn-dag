@@ -47,6 +47,12 @@ fn main() {
     if cmd == "beacon-show" {
         std::process::exit(beacon_show(&args[2..]));
     }
+    if cmd == "index-sign" {
+        std::process::exit(index_sign(&args[2..]));
+    }
+    if cmd == "index-verify" {
+        std::process::exit(index_verify(&args[2..]));
+    }
     if cmd == "backup" {
         std::process::exit(backup(&args[2..]));
     }
@@ -661,20 +667,113 @@ fn serve_tcp_inner(args: &[String], plain: bool) -> i32 {
     }
 }
 
-/// Insert `checkpointSigner` into a rendezvous descriptor JSON
-/// object (the vendored descriptor is a flat JSON object; browsers
-/// ignore unknown fields when dialing).
-fn descriptor_with_signer(descriptor_json: &str, signer_hex: &str) -> Result<String, String> {
+/// Insert `checkpointSigner` (and `beaconSigner` when distinct)
+/// into a rendezvous descriptor JSON object (the vendored
+/// descriptor is a flat JSON object; browsers ignore unknown
+/// fields when dialing).
+fn descriptor_with_signer(
+    descriptor_json: &str,
+    signer_hex: &str,
+    beacon_hex: &str,
+) -> Result<String, String> {
     let trimmed = descriptor_json.trim();
     let inner = trimmed
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .ok_or_else(|| "descriptor is not a JSON object".to_string())?;
+    let pins = format!("\"checkpointSigner\":\"{signer_hex}\",\"beaconSigner\":\"{beacon_hex}\"");
     if inner.trim().is_empty() {
-        Ok(format!("{{\"checkpointSigner\":\"{signer_hex}\"}}"))
+        Ok(format!("{{{pins}}}"))
     } else {
-        Ok(format!("{{\"checkpointSigner\":\"{signer_hex}\",{inner}}}"))
+        Ok(format!("{{{pins},{inner}}}"))
     }
+}
+
+/// `index-sign --index F --seed-file F [--out F]`: sign a fleet
+/// index JSON with the control-plane operator seed.
+fn index_sign(args: &[String]) -> i32 {
+    let (Some(index_path), Some(seed_path)) =
+        (arg_val(args, "--index"), arg_val(args, "--seed-file"))
+    else {
+        eprintln!("index-sign needs --index F --seed-file F");
+        return 2;
+    };
+    let json = match std::fs::read(&index_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("index-sign read {index_path}: {e}");
+            return 1;
+        }
+    };
+    let seed = match read_seed_file(&seed_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("index-sign seed: {e}");
+            return 1;
+        }
+    };
+    let wallet = match turn_dag_wallet::HotWallet::generate(&seed) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("index-sign wallet: {e:?}");
+            return 1;
+        }
+    };
+    let signed = turn_dag_node::SignedIndex::sign(&wallet, &json);
+    let out = arg_val(args, "--out").unwrap_or_else(|| format!("{index_path}.cbor"));
+    if let Err(e) = std::fs::write(&out, signed.to_cbor()) {
+        eprintln!("index-sign write {out}: {e}");
+        return 1;
+    }
+    println!("index signed signer={} out={out}", hex(&wallet.address().0));
+    0
+}
+
+/// `index-verify --file F [--signer HEX]`: verify a signed fleet
+/// index and print the index JSON to stdout.
+fn index_verify(args: &[String]) -> i32 {
+    let Some(path) = arg_val(args, "--file") else {
+        eprintln!("index-verify needs --file F");
+        return 2;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("index-verify read {path}: {e}");
+            return 1;
+        }
+    };
+    let signed = match turn_dag_node::SignedIndex::from_cbor(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("index-verify decode: {e}");
+            return 1;
+        }
+    };
+    if !signed.verify() {
+        eprintln!(
+            "index-verify: signature INVALID signer={}",
+            hex(&signed.signer.0)
+        );
+        return 1;
+    }
+    if let Some(expected) = arg_val(args, "--signer") {
+        if hex(&signed.signer.0) != expected.to_lowercase() {
+            eprintln!(
+                "index-verify: signer {} != pinned {expected}",
+                hex(&signed.signer.0)
+            );
+            return 1;
+        }
+    }
+    match String::from_utf8(signed.index_json.clone()) {
+        Ok(json) => println!("{json}"),
+        Err(_) => {
+            eprintln!("index-verify: index payload is not UTF-8 JSON");
+            return 1;
+        }
+    }
+    0
 }
 
 /// `beacon-show --file F`: verify a signed load beacon and print
@@ -730,6 +829,7 @@ fn serve_grpc(args: &[String]) -> i32 {
     let mut checkpoint_interval_secs: u64 = 5;
     let mut state_file: Option<String> = None;
     let mut beacon_out: Option<String> = None;
+    let mut beacon_seed_file: Option<String> = None;
     let mut beacon_interval_secs: u64 = 5;
     let mut checkpoint_history_max: u64 = 100;
     let mut it = args.iter();
@@ -751,6 +851,7 @@ fn serve_grpc(args: &[String]) -> i32 {
             "--checkpoint-history-max" => {
                 checkpoint_history_max = it.next().and_then(|v| v.parse().ok()).unwrap_or(100)
             }
+            "--beacon-seed-file" => beacon_seed_file = it.next().cloned(),
             "--beacon-out" => beacon_out = it.next().cloned(),
             "--beacon-interval-secs" => {
                 beacon_interval_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5)
@@ -833,6 +934,28 @@ fn serve_grpc(args: &[String]) -> i32 {
         "checkpoint signer={} branch={event_branch}",
         hex(&checkpoint_signer.address().0)
     );
+    // Beacon signer: a separate operator key for load beacons,
+    // so load attestations can rotate without touching the
+    // checkpoint trust anchor. Falls back to the checkpoint seed.
+    let beacon_seed = match &beacon_seed_file {
+        Some(path) => match read_seed_file(path) {
+            Ok(seed) => seed,
+            Err(e) => {
+                eprintln!("beacon seed: {e}");
+                return 1;
+            }
+        },
+        None => checkpoint_seed,
+    };
+    let beacon_signer =
+        std::sync::Arc::new(match turn_dag_wallet::HotWallet::generate(&beacon_seed) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("beacon signer: {e:?}");
+                return 1;
+            }
+        });
+    println!("beacon signer={}", hex(&beacon_signer.address().0));
     if let Some(out_path) = checkpoint_out.clone() {
         let broker_for_checkpoint = event_broker.clone();
         let signer_for_checkpoint = checkpoint_signer.clone();
@@ -911,14 +1034,18 @@ fn serve_grpc(args: &[String]) -> i32 {
     // browser subscribers get their trust anchor from the same
     // file as the rendezvous endpoint (no log scraping).
     let signer_hex = hex(&checkpoint_signer.address().0);
-    let descriptor =
-        match descriptor_with_signer(&grpc_listener.descriptor(&host_ip).to_json(), &signer_hex) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("descriptor signer pin: {e}");
-                return 1;
-            }
-        };
+    let beacon_hex = hex(&beacon_signer.address().0);
+    let descriptor = match descriptor_with_signer(
+        &grpc_listener.descriptor(&host_ip).to_json(),
+        &signer_hex,
+        &beacon_hex,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("descriptor signer pin: {e}");
+            return 1;
+        }
+    };
     println!("grpc-rendezvous descriptor={descriptor}");
     println!("grpc-turn url=turn:{ip}:{turn_port}?transport=tcp");
     if let Some(path) = &descriptor_out {
@@ -959,7 +1086,7 @@ fn serve_grpc(args: &[String]) -> i32 {
     // the live allocation count for node-index aggregation.
     if let Some(beacon_path) = beacon_out.clone() {
         let counter = live.allocation_counter();
-        let signer_for_beacon = checkpoint_signer.clone();
+        let signer_for_beacon = beacon_signer.clone();
         let total_quota = 200u64;
         std::thread::spawn(move || loop {
             let beacon = turn_dag_node::LoadBeacon::sign(

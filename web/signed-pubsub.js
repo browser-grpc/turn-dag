@@ -134,6 +134,30 @@ export function decodeSignedEventPayload(bytes) {
   };
 }
 
+/// Verify an operator-signed fleet index envelope ({core,
+/// signature} CBOR, mirroring turn-dag-node's SignedIndex) and
+/// return the parsed index. The pinned signer is the control-
+/// plane operator; node entries inside still carry their own
+/// descriptor pins and signed beacons.
+export function verifySignedIndex(bytes, expectedSignerHex) {
+  const envelope = cborDecode(bytes);
+  const core = cborDecode(envelope.core);
+  if (core.v !== 1) throw new Error('unsupported signed-index version');
+  const signerAddress = sha3_256(core.signer_pubkey).slice(0, 20);
+  if (!bytesEqual(signerAddress, core.signer)) {
+    throw new Error('index signer address does not match pubkey');
+  }
+  const signerHex = toHex(signerAddress);
+  if (expectedSignerHex && signerHex !== expectedSignerHex.toLowerCase()) {
+    throw new Error('index signer is not the pinned signer');
+  }
+  if (!ml_dsa65.verify(envelope.signature, envelope.core, core.signer_pubkey)) {
+    throw new Error('index signature invalid');
+  }
+  const index = JSON.parse(new TextDecoder().decode(core.index_json));
+  return { index, signer: signerHex, verified: true };
+}
+
 /// Verify an operator-signed branch-head checkpoint. The pinned
 /// signer address is the trust anchor; the checkpoint then pins
 /// the exact branch head and sequence a replay must reach.

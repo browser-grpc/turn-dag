@@ -56,19 +56,31 @@ const recordNet = (name, ok, detail, failDetail) =>
 try {
   const { selectNode } = await import(path.join(root, 'web/node-index.js'));
   const now = 1_700_000_000;
+  const node = (name, active, extra = {}) => ({
+    name,
+    descriptor: { checkpointSigner: name.padEnd(40, '0').slice(0, 40), beaconSigner: name.padEnd(40, '0').slice(0, 40) },
+    beacon: { verified: true, signer: name.padEnd(40, '0').slice(0, 40), activeAllocations: active, totalQuota: 200, ts: now },
+    ...extra,
+  });
   const idx = {
     generatedAt: now,
     nodes: [
-      { name: 'busy', descriptor: { checkpointSigner: 'aa'.repeat(20) }, beacon: { verified: true, signer: 'a', activeAllocations: 190, totalQuota: 200, ts: now } },
-      { name: 'idle', descriptor: { checkpointSigner: 'bb'.repeat(20) }, beacon: { verified: true, signer: 'b', activeAllocations: 5, totalQuota: 200, ts: now } },
-      { name: 'full', descriptor: { checkpointSigner: 'cc'.repeat(20) }, beacon: { verified: true, signer: 'c', activeAllocations: 200, totalQuota: 200, ts: now } },
-      { name: 'stale', descriptor: { checkpointSigner: 'dd'.repeat(20) }, beacon: { verified: true, signer: 'd', activeAllocations: 0, totalQuota: 200, ts: now - 3600 } },
-      { name: 'forged', descriptor: { checkpointSigner: 'ee'.repeat(20) }, beacon: { verified: false, signer: 'e', activeAllocations: 0, totalQuota: 200, ts: now } },
+      node('busy', 190),
+      node('idle', 5),
+      node('full', 200),
+      { ...node('stale', 0), beacon: { ...node('stale', 0).beacon, ts: now - 3600 } },
+      { ...node('forged', 0), beacon: { ...node('forged', 0).beacon, verified: false } },
+      { ...node('wrongkey', 0), beacon: { ...node('wrongkey', 0).beacon, signer: 'ff'.repeat(20) } },
+      node('quar', 0, { quarantined: true }),
+      node('tie-a', 10),
+      node('tie-b', 10),
     ],
   };
   const picked = selectNode(idx, now);
-  const ok = picked?.name === 'idle' && selectNode({ nodes: idx.nodes.slice(2) }, now) === null;
-  record('node-index:select-least-loaded', ok ? 'PASS' : 'FAIL', `picked=${picked?.name} full/stale/forged excluded`);
+  const tie = selectNode({ nodes: idx.nodes.slice(7) }, now, { rttByName: { 'tie-a': 50, 'tie-b': 5 } });
+  const onlyExcluded = selectNode({ nodes: idx.nodes.slice(2, 7) }, now);
+  const ok = picked?.name === 'idle' && onlyExcluded === null && tie?.name === 'tie-b';
+  record('node-index:select-least-loaded', ok ? 'PASS' : 'FAIL', `picked=${picked?.name} full/stale/forged/wrongkey/quarantined excluded`);
 } catch (e) {
   record('node-index:select-least-loaded', 'FAIL', String(e).slice(0, 200));
 }
@@ -1450,6 +1462,35 @@ try {
               JSON.stringify(result).slice(0, 250));
           }
 
+          // Node-index dial: a down node (unreachable descriptor)
+          // is probed first and skipped, a full node is never
+          // tried, and the session lands on the real node.
+          if (name === 'chromium') {
+            await pg.waitForFunction(() => !!window.__grpcEchoViaIndex, null, { timeout: 20000 });
+            const nowSecs = Math.floor(Date.now() / 1000);
+            const idxResult = await pg.evaluate(async ({ d, t, u, p, nowSecs }) => {
+              const pin = d.beaconSigner || d.checkpointSigner;
+              const mkBeacon = (active) => ({ verified: true, signer: pin, activeAllocations: active, totalQuota: 200, ts: nowSecs });
+              const down = { ...d, host: '10.99.9.9' };
+              const index = {
+                generatedAt: nowSecs,
+                nodes: [
+                  { name: 'down-node', descriptor: down, beacon: mkBeacon(0), turnUrl: t },
+                  { name: 'full-node', descriptor: d, beacon: mkBeacon(200), turnUrl: t },
+                  { name: 'quarantined-node', descriptor: d, beacon: mkBeacon(0), turnUrl: t, quarantined: true },
+                  { name: 'real-node', descriptor: d, beacon: mkBeacon(3), turnUrl: t },
+                ],
+              };
+              return window.__grpcEchoViaIndex(index, t, u, p, 'hello-index', nowSecs, 4000);
+            }, { d: grpcDescriptor, t: turnTcpUrl, u: USER, p: PASS, nowSecs })
+              .catch((e) => ({ error: String(e).slice(0, 250) }));
+            record('grpc:node-index-dial-fallback',
+              idxResult?.message === 'echo: hello-index' && idxResult?.node === 'real-node'
+                && idxResult?.tried?.join(',') === 'down-node,real-node'
+                ? 'PASS' : (REQUIRE ? 'FAIL' : 'SKIP'),
+              `landed=${idxResult?.node} tried=${idxResult?.tried?.join(',')}`);
+          }
+
           await pg.evaluate((seed) => window.__grpcUseDemoWallet(seed), ({ firefox: 'a1', chromium: 'b2', webkit: 'c3' }[name]).repeat(32));
           const topic = `orders-${name}-${Date.now()}`;
           const pubSubCall = pg.evaluate(
@@ -1721,6 +1762,17 @@ try {
                   && /^[0-9a-f]{40}$/.test(pinnedSigner || '');
                 record('grpc:branch-checkpoint-verified', checkpointOk ? 'PASS' : 'FAIL',
                   `browser verified signed branch head=${checkpoint?.head?.slice(0, 12)} lastSeq=${checkpoint?.lastSeq}`);
+                if (process.env.SIGNED_INDEX_FILE && process.env.SIGNED_INDEX_SIGNER) {
+                  const indexBytes = Array.from(fs.readFileSync(process.env.SIGNED_INDEX_FILE));
+                  const signedIndex = await crPage.evaluate(
+                    ({ bytes, signer }) => window.__verifySignedIndex(bytes, signer),
+                    { bytes: indexBytes, signer: process.env.SIGNED_INDEX_SIGNER },
+                  ).catch((e) => ({ error: String(e).slice(0, 200) }));
+                  record('grpc:signed-index-verified',
+                    signedIndex?.verified === true && Array.isArray(signedIndex?.index?.nodes)
+                      ? 'PASS' : (REQUIRE ? 'FAIL' : 'SKIP'),
+                    `index signer=${signedIndex?.signer?.slice(0, 12)} nodes=${signedIndex?.index?.nodes?.length}`);
+                }
               }
             } catch (e) {
               record('grpc:webkit-cross-instance-replay-over-turn-tcp', 'SKIP', `WebKit cross-instance replay failed here: ${String(e).slice(0, 220)}`);

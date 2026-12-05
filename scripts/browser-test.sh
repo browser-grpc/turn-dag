@@ -49,6 +49,11 @@ fi
 GRPC_PID=""
 if [ -c /dev/net/tun ]; then
   openssl rand -hex 32 > /tmp/checkpoint-seed.hex
+  openssl rand -hex 32 > /tmp/index-seed.hex
+  printf '{"generatedAt":1,"nodes":[]}' > /tmp/fleet-index.json
+  INDEX_SIGNER="$(./target/debug/turn-dag-node index-sign --index /tmp/fleet-index.json --seed-file /tmp/index-seed.hex --out /tmp/fleet-index.json.cbor | grep -o 'signer=[0-9a-f]*' | cut -d= -f2)"
+  export SIGNED_INDEX_FILE=/tmp/fleet-index.json.cbor
+  export SIGNED_INDEX_SIGNER="$INDEX_SIGNER"
   ./target/debug/turn-dag-node serve-grpc --descriptor-out /tmp/grpc-descriptor.json \
     --checkpoint-seed-file /tmp/checkpoint-seed.hex --checkpoint-out /tmp/grpc-checkpoint.cbor --checkpoint-interval-secs 1 \
     --user browser-test-user --pass browser-test-secret >/tmp/grpc-server.log 2>&1 &

@@ -32,6 +32,12 @@ if [ ! -s state/checkpoints/checkpoint-seed.hex ]; then
 else
   echo "onboard: checkpoint signer seed exists, kept"
 fi
+if [ ! -s state/checkpoints/beacon-seed.hex ]; then
+  run_node keygen --out /var/lib/turn-dag/checkpoints/beacon-seed.hex
+  echo "onboard: beacon signer seed created (0600, separate from checkpoint seed)"
+else
+  echo "onboard: beacon signer seed exists, kept"
+fi
 if [ ! -f .env ]; then
   PASS="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
   sed -e "s|turn-dag-node:REPLACE_WITH_GIT_SHA_OR_DIGEST|$IMAGE|" \

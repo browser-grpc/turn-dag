@@ -53,7 +53,7 @@ check_host() {
     sleep 2
     [ "$i" = 30 ] && { echo "rehearsal: $name not ready" >&2; exit 1; }
   done
-  signer="$(python3 -c "import json;print(json.load(open('$d/state/descriptor/descriptor.json'))['checkpointSigner'])")"
+  signer="$(python3 -c "import json;d=json.load(open('$d/state/descriptor/descriptor.json'));print(d.get('beaconSigner') or d['checkpointSigner'])")"
   beacon="$(cd "$d" && docker compose -p "$name" run --rm -T turn-dag-node beacon-show --file /var/lib/turn-dag/descriptor/beacon.cbor 2>/dev/null | tail -1)"
   echo "$beacon" | grep -q "\"signer\":\"$signer\"" \
     || { echo "rehearsal: $name beacon signer != descriptor pin: $beacon" >&2; exit 1; }

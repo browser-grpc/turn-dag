@@ -396,8 +396,8 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   Suite: `tcp:dedicated-upstream-only`, `*:turn-tcp-gather`,
   `grpc:{firefox,chromium,webkit}-echo-over-turn-tcp`
   (all pass, selected pair `relay/host`).
-- Suite total is now 69 passed / 3 skipped (Firefox + WebKit
-  turns and fresh-context); cargo runs 162 tests including the
+- Suite total is now 71 passed / 3 skipped (Firefox + WebKit
+  turns and fresh-context); cargo runs 163 tests including the
   vendored crates' unit tests (path deps under the workspace
   root are auto-members; their sources carry crate-level lint
   allowances since upstream's clippy baseline differs).
@@ -499,6 +499,20 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   (`history/checkpoint-<seq>.cbor`, immutable per new head) and
   `deploy/control.sh` (inventory-driven staged status/pins/
   rollout over ssh, health-gated, stops on first failure).
+- **Index consumption + signing**: `SignedIndex` (operator
+  CBOR envelope over the index JSON; `index-sign`/`index-verify`
+  CLI; browser `verifySignedIndex` mirrors checkpoints).
+  `control.sh index` now adds per-node `turnUrl` and marks
+  `quarantined` when a verified beacon's signer is not the
+  descriptor-pinned key. Selection (`rankNodes`) requires the
+  beacon signer to equal `beaconSigner` (falling back to
+  `checkpointSigner`), excludes quarantined nodes, and breaks
+  load ties by measured RTT. Beacons got a dedicated key:
+  `--beacon-seed-file` (fleet: `state/checkpoints/beacon-seed.hex`),
+  descriptor carries `beaconSigner` distinct from
+  `checkpointSigner`. Browser dial: `__grpcEchoViaIndex` ranks,
+  probes by dialing, and falls back (suite:
+  `grpc:node-index-dial-fallback`, `grpc:signed-index-verified`).
 - **Scaling wiring**: `publish-image` now builds multi-arch
   (amd64+arm64 buildx manifest list, one digest). Signed load
   beacons (`LoadBeacon` in turn-dag-node: ML-DSA-signed active/

@@ -28,5 +28,6 @@ exec turn-dag-node serve-grpc \
   --checkpoint-out "$STATE/checkpoints/checkpoint.cbor" \
   --checkpoint-interval-secs "${TURNDAG_CHECKPOINT_INTERVAL_SECS:-5}" \
   --state-file "$STATE/ledger/wire-state.cbor" \
+  --beacon-seed-file "$STATE/checkpoints/beacon-seed.hex" \
   --beacon-out "$STATE/descriptor/beacon.cbor" \
   --user "${TURN_USER:-turn-dag}" --pass "${TURN_PASS:?set TURN_PASS in deploy/.env}"

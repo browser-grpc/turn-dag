@@ -47,6 +47,18 @@ Rollout waits for descriptor + checkpoint, then prints the signer.
 State volumes are untouched by rollout, so signer, branch head, and
 sequence survive an image change.
 
+## Real two-host run (the remaining manual drill)
+
+`rehearse-two-host.sh` is a same-machine stand-in. On two real
+hosts: onboard each (`onboard.sh`, record each descriptor's
+`checkpointSigner` + `beaconSigner`), stage the GHCR digest with
+`control.sh rollout …@sha256:…`, sync pins (`control.sh pins
+--write`), publish the index (`control.sh index`, optionally
+signed via `INDEX_SIGN_IMAGE`/`INDEX_SIGN_SEED_FILE`), and dial
+from a browser with `__grpcEchoViaIndex` — it must land on the
+least-loaded node and fall back when the first node is down.
+This drill needs a second machine and has not been run here.
+
 ## Operate
 
 - Logs: `docker compose logs -f` (log rotation is capped in Compose).

@@ -347,6 +347,93 @@ impl LoadBeacon {
     }
 }
 
+/// Operator-signed fleet index: a CBOR envelope whose core
+/// carries the index JSON verbatim. A compromised index *host*
+/// can withhold or misorder entries, but cannot forge nodes —
+/// each node entry still carries its own descriptor pins and
+/// signed beacon, and this envelope pins the list itself to the
+/// control-plane operator key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIndex {
+    pub signer: PqAddress,
+    pub signer_pubkey: Vec<u8>,
+    pub index_json: Vec<u8>,
+    pub sig: Vec<u8>,
+    core_bytes: Vec<u8>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SignedIndexCoreWire {
+    v: u8,
+    signer: serde_bytes::ByteArray<20>,
+    signer_pubkey: serde_bytes::ByteBuf,
+    index_json: serde_bytes::ByteBuf,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SignedIndexEnvelopeWire {
+    core: serde_bytes::ByteBuf,
+    signature: serde_bytes::ByteBuf,
+}
+
+impl SignedIndex {
+    /// Sign index JSON bytes with the control-plane wallet.
+    pub fn sign(signer_wallet: &HotWallet, index_json: &[u8]) -> Self {
+        let core = SignedIndexCoreWire {
+            v: 1,
+            signer: serde_bytes::ByteArray::from(signer_wallet.address().0),
+            signer_pubkey: serde_bytes::ByteBuf::from(signer_wallet.public_key().to_vec()),
+            index_json: serde_bytes::ByteBuf::from(index_json.to_vec()),
+        };
+        let mut core_bytes = Vec::new();
+        ciborium::into_writer(&core, &mut core_bytes).expect("CBOR core cannot fail");
+        let sig = signer_wallet.sign(&core_bytes);
+        Self {
+            signer: signer_wallet.address(),
+            signer_pubkey: signer_wallet.public_key().to_vec(),
+            index_json: index_json.to_vec(),
+            sig,
+            core_bytes,
+        }
+    }
+
+    /// Verify the envelope signature and pubkey→address binding.
+    pub fn verify(&self) -> bool {
+        PqAddress::from_pubkey(&self.signer_pubkey) == self.signer
+            && HotWallet::verify(&self.signer_pubkey, &self.core_bytes, &self.sig)
+    }
+
+    /// Canonical CBOR envelope ({core, signature}).
+    pub fn to_cbor(&self) -> Vec<u8> {
+        let envelope = SignedIndexEnvelopeWire {
+            core: serde_bytes::ByteBuf::from(self.core_bytes.clone()),
+            signature: serde_bytes::ByteBuf::from(self.sig.clone()),
+        };
+        let mut out = Vec::new();
+        ciborium::into_writer(&envelope, &mut out).expect("CBOR envelope cannot fail");
+        out
+    }
+
+    /// Decode a CBOR signed index; errors on malformed input.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, String> {
+        let envelope: SignedIndexEnvelopeWire =
+            ciborium::from_reader(bytes).map_err(|e| e.to_string())?;
+        let core_bytes = envelope.core.into_vec();
+        let core: SignedIndexCoreWire =
+            ciborium::from_reader(&core_bytes[..]).map_err(|e| e.to_string())?;
+        if core.v != 1 {
+            return Err("unsupported signed-index version".to_string());
+        }
+        Ok(Self {
+            signer: PqAddress(core.signer.into_array()),
+            signer_pubkey: core.signer_pubkey.into_vec(),
+            index_json: core.index_json.into_vec(),
+            sig: envelope.signature.into_vec(),
+            core_bytes,
+        })
+    }
+}
+
 /// Burn checker backed by this node's own ledger (the origin's
 /// serial record is the confirmation; there is no voting weight).
 pub struct LedgerBurnConfirmation<'a>(pub &'a Ledger);
@@ -442,6 +529,22 @@ pub fn mint_one(
 mod tests {
     use super::*;
     use turn_dag_turn::Transport;
+
+    #[test]
+    fn signed_index_signs_verifies_and_detects_tamper() {
+        let operator = wallet(41);
+        let signed = SignedIndex::sign(&operator, br#"{"nodes":[]}"#);
+        assert!(signed.verify());
+        let back = SignedIndex::from_cbor(&signed.to_cbor()).unwrap();
+        assert_eq!(back, signed);
+        assert_eq!(back.index_json, br#"{"nodes":[]}"#);
+        // A swapped payload cannot survive encode/decode: the
+        // signed core is the canonical payload carrier.
+        let mut decoded = SignedIndex::from_cbor(&signed.to_cbor()).unwrap();
+        decoded.sig[0] ^= 1;
+        assert!(!decoded.verify());
+        assert!(SignedIndex::from_cbor(b"junk").is_err());
+    }
 
     #[test]
     fn load_beacon_signs_verifies_and_detects_tamper() {
