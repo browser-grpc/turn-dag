@@ -396,7 +396,7 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   Suite: `tcp:dedicated-upstream-only`, `*:turn-tcp-gather`,
   `grpc:{firefox,chromium,webkit}-echo-over-turn-tcp`
   (all pass, selected pair `relay/host`).
-- Suite total is now 71 passed / 3 skipped (Firefox + WebKit
+- Suite total is now 72 passed / 3 skipped (Firefox + WebKit
   turns and fresh-context); cargo runs 163 tests including the
   vendored crates' unit tests (path deps under the workspace
   root are auto-members; their sources carry crate-level lint
@@ -499,6 +499,18 @@ Do in order. Each step: implement, test in Docker, commit, do not skip tests.
   (`history/checkpoint-<seq>.cbor`, immutable per new head) and
   `deploy/control.sh` (inventory-driven staged status/pins/
   rollout over ssh, health-gated, stops on first failure).
+- **Publish + wallet consumption round**: `publish-image` is a
+  native per-arch matrix (amd64/arm64 runners, push-by-digest)
+  with a merge job producing one manifest list — no QEMU.
+  `web/server.mjs` serves `/fleet-index.json[.cbor]` from
+  `TURNDAG_INDEX_DIR` with `no-store`; `__grpcEchoAuto` fetches
+  and verifies the signed index, shows age/selected node in
+  `#index-status`, and dials through it (default path).
+  `__grpcIssueAndEchoViaIndex` adds index-driven issuance:
+  redeem is attempted at the top-ranked node and quota/redeem
+  failures reselect (suite `grpc:index-issuance-reselect`).
+  `control.sh status` flags BEACON MISMATCH when the live
+  beacon signer is not descriptor-pinned.
 - **Index consumption + signing**: `SignedIndex` (operator
   CBOR envelope over the index JSON; `index-sign`/`index-verify`
   CLI; browser `verifySignedIndex` mirrors checkpoints).

@@ -24,9 +24,23 @@ const MIME = {
   '.css': 'text/css',
 };
 
+// Fleet index home: publish deploy/control.sh output here (the
+// JSON, and the signed .cbor when INDEX_SIGN_* is configured).
+//   TURNDAG_INDEX_DIR=/path/to/index-dir node web/server.mjs
+const indexDir = process.env.TURNDAG_INDEX_DIR || path.join(repoRoot, 'fleet-index');
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   let filePath;
+  if (url.pathname === '/fleet-index.json' || url.pathname === '/fleet-index.json.cbor') {
+    const fp = path.join(indexDir, url.pathname.slice(1));
+    if (!fs.existsSync(fp)) { res.writeHead(404); res.end('no fleet index published'); return; }
+    // The index is a live hint (beacons age out in ~60s): never cache.
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('content-type', url.pathname.endsWith('.cbor') ? 'application/cbor' : 'application/json');
+    fs.createReadStream(fp).pipe(res);
+    return;
+  }
   if (url.pathname.startsWith('/grpc-vendor/')) {
     const gv = path.join(repoRoot, 'vendor/grpc-dc/js');
     const rel = url.pathname.slice('/grpc-vendor/'.length);

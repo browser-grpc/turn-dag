@@ -2,8 +2,8 @@
 # Thin wrapper only: the image itself is the Dockerfile `run` target.
 # Fleet hosts roll out the printed digest via deploy/rollout.sh:
 #   ./rollout.sh ghcr.io/browser-grpc/turn-dag-node@sha256:<digest>
-# Multi-arch (amd64 + arm64): one manifest list, one digest pin —
-# x86 and arm64 (e.g. DGX Spark) hosts pull the same reference.
+# Per-arch native runners (no QEMU emulation) push by digest; the
+# merge job assembles one manifest list — one tag, one digest pin.
 name: publish-image
 on:
   push:
@@ -13,32 +13,74 @@ permissions:
   contents: read
   packages: write
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: build
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: run
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}-node
+          outputs: type=image,push-by-digest=true,name-canonical=true
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          echo "${{ steps.push.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}.txt"
+          cat "/tmp/digests/${{ matrix.arch }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*.txt
+          if-no-files-found: error
+  merge:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
         run: |
           IMAGE="ghcr.io/${{ github.repository }}-node"
           TAG="$IMAGE:${GITHUB_SHA::7}"
-          docker buildx build --target run \
-            --platform linux/amd64,linux/arm64 \
-            -t "$TAG" --push .
+          SOURCES=""
+          for f in /tmp/digests/*.txt; do
+            SOURCES="$SOURCES $IMAGE@$(cat "$f")"
+          done
+          echo "merging:$SOURCES"
+          docker buildx imagetools create -t "$TAG" $SOURCES
           DIGEST="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
-          echo "Pushed $TAG (linux/amd64, linux/arm64)"
-          echo "Digest pin for deploy/rollout.sh: $IMAGE@$DIGEST"
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           {
             echo "## turn-dag-node image"
             echo "- Tag: \`$TAG\`"
-            echo "- Platforms: \`linux/amd64, linux/arm64\`"
+            echo "- Platforms: \`linux/amd64, linux/arm64\` (native runners)"
             echo "- Rollout pin: \`$IMAGE@$DIGEST\`"
           } >> "$GITHUB_STEP_SUMMARY"
+          echo "Rollout pin: $IMAGE@$DIGEST"

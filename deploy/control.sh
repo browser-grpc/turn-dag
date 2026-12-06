@@ -22,8 +22,18 @@ cmd_status() {
     echo "== $name ($target)"
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" \
       "cd $REMOTE_DIR && docker compose ps --format '{{.Status}}' && \
-       python3 -c \"import json; d=json.load(open('state/descriptor/descriptor.json')); print('signer=' + d.get('checkpointSigner','missing'))\"" \
+       python3 -c \"import json; d=json.load(open('state/descriptor/descriptor.json')); print('signer=' + d.get('checkpointSigner','missing')); print('beaconSigner=' + d.get('beaconSigner','missing'))\"" \
       || { echo "control: $name unreachable/failed" >&2; exit 1; }
+    # Flag (do not fail the fleet report) when the live beacon is
+    # signed by a key the descriptor does not pin.
+    desc_signer="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" \
+      "python3 -c \"import json; d=json.load(open('$REMOTE_DIR/state/descriptor/descriptor.json')); print(d.get('beaconSigner') or d.get('checkpointSigner',''))\"" 2>/dev/null || echo "")"
+    beacon_signer="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" \
+      "cd $REMOTE_DIR && docker compose run --rm -T turn-dag-node beacon-show --file /var/lib/turn-dag/descriptor/beacon.cbor" 2>/dev/null \
+      | python3 -c "import json,sys; print(json.load(sys.stdin).get('signer',''))" 2>/dev/null || echo "")"
+    if [ -n "$desc_signer" ] && [ -n "$beacon_signer" ] && [ "$desc_signer" != "$beacon_signer" ]; then
+      echo "control: WARNING $name BEACON MISMATCH descriptor-pin=$desc_signer beacon=$beacon_signer (will be quarantined in index)" >&2
+    fi
   done
 }
 

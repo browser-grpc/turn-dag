@@ -66,6 +66,78 @@ window.__verifyBranchCheckpoint = (bytes, expectedSignerHex) =>
 window.__verifySignedIndex = (bytes, expectedSignerHex) =>
   verifySignedIndex(Uint8Array.from(bytes), expectedSignerHex);
 
+// Default index-driven dial: fetch the signed fleet index,
+// verify the operator envelope, show its age in the page, and
+// dial through it. This is the normal path; the descriptor-only
+// helpers remain for single-node use. Credentials come from the
+// caller's issuance flow (see __grpcIssueAndEchoViaIndex).
+window.__grpcEchoAuto = async (message, opts = {}) => {
+  const {
+    indexUrl = '/fleet-index.json.cbor',
+    signer = null,
+    username,
+    credential,
+    turnUrl = null,
+  } = opts;
+  const resp = await fetch(indexUrl, { cache: 'no-store' });
+  if (!resp.ok) throw new Error(`fleet index fetch failed: ${resp.status}`);
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const { index, signer: indexSigner } = verifySignedIndex(bytes, signer);
+  const now = Math.floor(Date.now() / 1000);
+  const age = Math.max(0, now - (index.generatedAt || now));
+  const el = document.getElementById('index-status');
+  const result = await window.__grpcEchoViaIndex(index, turnUrl, username, credential, message, now);
+  if (el) {
+    el.textContent = `index: signer=${indexSigner.slice(0, 12)} age=${age}s nodes=${index.nodes?.length || 0} selected=${result.node}`;
+  }
+  return { ...result, indexAgeSecs: age, indexSigner };
+};
+
+// Index-driven issuance + dial: select a node, ask the caller's
+// redeem transport for a credential *at that node*, and on a
+// quota/redeem failure move to the next candidate instead of
+// failing the whole flow. The redeem transport is deployment-
+// specific (REST redeem, stdio oracle, ...); this owns the
+// selection/retry policy and the final dial.
+window.__grpcIssueAndEchoViaIndex = async (index, redeemForNode, message, nowSecs) => {
+  const now = typeof nowSecs === 'number' ? nowSecs : Math.floor(Date.now() / 1000);
+  const candidates = rankNodes(index, now);
+  const tried = [];
+  let lastError = null;
+  for (const node of candidates) {
+    tried.push(node.name);
+    let issued;
+    try {
+      issued = await redeemForNode(node);
+    } catch (e) {
+      lastError = e;
+      continue;
+    }
+    try {
+      const channel = await rendezvousChannel(node.descriptor, {
+        iceServers: [{ urls: issued.turnUrl || node.turnUrl, username: issued.username, credential: issued.credential }],
+        iceTransportPolicy: 'relay',
+        timeoutMs: 8000,
+      });
+      try {
+        const client = new EchoClient(channel);
+        const resp = await client.unary(new EchoRequest({ message, count: 0 }));
+        return {
+          message: resp.message,
+          node: node.name,
+          tried,
+          pairType: await pairType(channel.peerConnection),
+        };
+      } finally {
+        channel.closeRendezvous();
+      }
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw new Error(`issuance failed on all index nodes (tried=${tried.join(',') || 'none'}): ${lastError?.message || 'no candidates'}`);
+};
+
 // Dial Echo through the fleet node index: rank verified-beacon
 // nodes (least loaded first), probe each by actually dialing,
 // and fall back to the next candidate on failure. The returned

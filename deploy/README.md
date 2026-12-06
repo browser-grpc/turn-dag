@@ -77,9 +77,16 @@ pin, read from the descriptor's bundled `checkpointSigner`),
 `index [OUT]` (aggregate descriptors + *verified* signed load
 beacons into `fleet-index.json` for browser selection), and
 staged `rollout IMAGE[@digest]` — host-by-host, health-gated,
-stops at the first failure. Images are published to GHCR by the
-`publish-image` workflow as a multi-arch (amd64+arm64) manifest
-list with the digest printed for pinning. A signed load beacon
+stops at the first failure (`status` also flags BEACON MISMATCH
+when a live beacon is not signed by the descriptor-pinned key).
+Images are published to GHCR by the `publish-image` workflow:
+native per-arch runners push by digest and a merge job emits
+one multi-arch manifest list with the digest printed for
+pinning. Serve the index (`fleet-index.json` + signed `.cbor`)
+to wallets with `web/server.mjs` (`TURNDAG_INDEX_DIR`); the
+browser verifies the envelope, shows index age, and dials via
+the index by default (`__grpcEchoAuto`), including
+issuance-with-reselection (`__grpcIssueAndEchoViaIndex`). A signed load beacon
 (`state/descriptor/beacon.cbor`, written every 5 s by
 `serve-grpc --beacon-out`) attests the live allocation count
 under the checkpoint signer key; check it with

@@ -1491,6 +1491,34 @@ try {
               `landed=${idxResult?.node} tried=${idxResult?.tried?.join(',')}`);
           }
 
+          // Index-driven issuance: redeem is attempted at the
+          // top-ranked node first; a quota refusal reselects.
+          if (name === 'chromium') {
+            const nowSecs = Math.floor(Date.now() / 1000);
+            const issueResult = await pg.evaluate(async ({ d, t, u, p, nowSecs }) => {
+              const pin = d.beaconSigner || d.checkpointSigner;
+              const mkBeacon = (active) => ({ verified: true, signer: pin, activeAllocations: active, totalQuota: 200, ts: nowSecs });
+              const index = {
+                generatedAt: nowSecs,
+                nodes: [
+                  { name: 'quota-node', descriptor: d, beacon: mkBeacon(0), turnUrl: t },
+                  { name: 'real-node', descriptor: d, beacon: mkBeacon(3), turnUrl: t },
+                ],
+              };
+              const redeemForNode = async (node) => {
+                if (node.name === 'quota-node') throw new Error('UserQuotaExceeded');
+                return { username: u, credential: p, turnUrl: t };
+              };
+              return window.__grpcIssueAndEchoViaIndex(index, redeemForNode, 'hello-issue', nowSecs);
+            }, { d: grpcDescriptor, t: turnTcpUrl, u: USER, p: PASS, nowSecs })
+              .catch((e) => ({ error: String(e).slice(0, 250) }));
+            record('grpc:index-issuance-reselect',
+              issueResult?.message === 'echo: hello-issue' && issueResult?.node === 'real-node'
+                && issueResult?.tried?.join(',') === 'quota-node,real-node'
+                ? 'PASS' : (REQUIRE ? 'FAIL' : 'SKIP'),
+              `landed=${issueResult?.node} tried=${issueResult?.tried?.join(',')}`);
+          }
+
           await pg.evaluate((seed) => window.__grpcUseDemoWallet(seed), ({ firefox: 'a1', chromium: 'b2', webkit: 'c3' }[name]).repeat(32));
           const topic = `orders-${name}-${Date.now()}`;
           const pubSubCall = pg.evaluate(
