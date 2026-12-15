@@ -1,36 +1,56 @@
 #!/bin/sh
-# Pinned-image rollout for this host's turn-dag node:
-#   ./rollout.sh ghcr.io/browser-grpc/turn-dag-node@sha256:<digest>
-#   ./rollout.sh turn-dag-node:<git-short-sha>   # built locally
-# Records the pin in .env (previous pin kept in .env.bak for rollback:
-# `./rollout.sh $(grep -h TURNDAG_IMAGE .env.bak | cut -d= -f2)`),
-# pulls or builds, recreates the container, and waits for the
-# descriptor + checkpoint to (re)appear before printing the pinned
-# checkpoint signer address subscribers should trust.
+# Replace one host, preserving the exact running image for recovery.
 set -eu
 cd "$(dirname "$0")"
-[ -n "${1:-}" ] || { echo "usage: ./rollout.sh IMAGE[@sha256:digest]" >&2; exit 2; }
-IMAGE="$1"
-[ -f .env ] || { echo "rollout: no .env - run ./onboard.sh first" >&2; exit 1; }
-cp .env .env.bak
-if grep -q '^TURNDAG_IMAGE=' .env; then
-  sed -i "s|^TURNDAG_IMAGE=.*|TURNDAG_IMAGE=$IMAGE|" .env
-else
-  echo "TURNDAG_IMAGE=$IMAGE" >> .env
+umask 077
+IMAGE="${1:?usage: ./rollout.sh IMAGE [--local]}"
+[ -f .env ] || { echo "rollout: run onboard.sh first" >&2; exit 1; }
+exec 9>.maintenance.lock
+flock -n 9 || { echo "maintenance already in progress" >&2; exit 1; }
+unset TURNDAG_IMAGE
+old="$(docker compose ps -q turn-dag-node)"
+previous=""
+if [ -n "$old" ]; then
+  previous="$(docker inspect --format '{{.Image}}' "$old")"
 fi
-case "$IMAGE" in
-  *@sha256:*|*/*) echo "rollout: pulling $IMAGE"; docker pull "$IMAGE" ;;
-  *) echo "rollout: building $IMAGE (target run)"; docker build -t "$IMAGE" --target run .. ;;
-esac
-docker compose up -d --no-build --force-recreate
-for i in $(seq 1 30); do
-  if [ -s state/descriptor/descriptor.json ] && [ -s state/checkpoints/checkpoint.cbor ]; then
-    break
+# Fetch/build before changing any on-disk pin.
+if [ "${2:-}" = --local ]; then
+  docker image inspect "$IMAGE" >/dev/null
+else
+  case "$IMAGE" in
+    *@sha256:*|*/*) docker pull "$IMAGE" ;;
+    *) docker build -t "$IMAGE" --target run .. ;;
+  esac
+fi
+pin_image() {
+  awk -v image="$1" 'BEGIN { print "TURNDAG_IMAGE=" image } !/^TURNDAG_IMAGE=/' .env.bak > .env.new
+  mv .env.new .env
+}
+start_node() {
+  docker compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 60
+}
+cp .env .env.bak
+pin_image "$IMAGE"
+if ! start_node; then
+  echo "rollout: replacement failed, restoring previous configuration" >&2
+  cp .env.bak .env
+  if [ -n "$previous" ]; then
+    # A mutable tag may have been rebuilt in place.
+    pin="$(sed -n 's/^TURNDAG_IMAGE=//p' .env)"
+    if [ "$(docker image inspect --format '{{.Id}}' "$pin" 2>/dev/null || true)" != "$previous" ]; then
+      pin="turn-dag-rollback:${previous#sha256:}"
+      docker tag "$previous" "$pin"
+      pin_image "$pin"
+    fi
+    if start_node; then
+      echo "rollout: rollback healthy ($previous)" >&2
+    else
+      echo "rollout: rollback failed, inspect docker compose logs" >&2
+      exit 2
+    fi
+  else
+    echo "rollout: no previous running container" >&2
   fi
-  [ "$i" = 30 ] && { echo "rollout: descriptor/checkpoint not ready in 60s" >&2; docker compose logs --tail 50; exit 1; }
-  sleep 2
-done
-echo "rollout: running image: $(docker compose images -q turn-dag-node 2>/dev/null || docker inspect --format '{{.Image}}' "$(docker compose ps -q turn-dag-node)")"
-docker compose logs 2>/dev/null | grep 'checkpoint signer=' | tail -1 || true
-cat state/descriptor/descriptor.json; echo
-echo "rollout: OK image=$IMAGE (rollback pin in .env.bak)"
+  exit 1
+fi
+echo "rollout: healthy image=$IMAGE"

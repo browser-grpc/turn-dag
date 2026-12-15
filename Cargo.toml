@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/turn-dag-snapshot",
     "crates/turn-dag-element",
     "crates/turn-dag-wallet",
     "crates/turn-dag-ledger",

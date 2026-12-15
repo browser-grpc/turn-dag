@@ -2,7 +2,7 @@
 # Browsers reach ONLY the embedded grpc-dc server, only over TURN/TCP
 # (dedicated-upstream mode in serve-grpc). All durable state is in
 # bind mounts under ./state so a host rebuild keeps the same node:
-#   state/ledger/       node-state.cbor (serial ledger + ticket
+#   state/ledger/       fleet-state.cbor (serial ledger + ticket
 #                       registry; CLI flows use --state-file there)
 #   state/checkpoints/  checkpoint signer seed (0600) + checkpoint.cbor
 #   state/descriptor/   rendezvous descriptor served to browsers
@@ -21,12 +21,11 @@ services:
     cap_add: [NET_ADMIN]
     devices: ["/dev/net/tun:/dev/net/tun"]
     environment:
-      TURN_USER: ${TURN_USER:-turn-dag}
-      TURN_PASS: ${TURN_PASS:?set TURN_PASS in deploy/.env (see onboard.sh)}
       TURNDAG_TUN: ${TURNDAG_TUN:-turndag1}
       TURNDAG_TURN_IP: ${TURNDAG_TURN_IP:-10.99.1.1}
       TURNDAG_HOST_IP: ${TURNDAG_HOST_IP:-10.99.1.2}
       TURNDAG_TURN_PORT: ${TURNDAG_TURN_PORT:-3478}
+      TURNDAG_TOTAL_QUOTA: ${TURNDAG_TOTAL_QUOTA:-200}
       TURNDAG_GRPC_PORT: ${TURNDAG_GRPC_PORT:-50051}
       TURNDAG_CHECKPOINT_INTERVAL_SECS: ${TURNDAG_CHECKPOINT_INTERVAL_SECS:-5}
     volumes:
@@ -36,7 +35,13 @@ services:
       - ./state/descriptor:/var/lib/turn-dag/descriptor
       - ./state/secrets:/var/lib/turn-dag/secrets
     healthcheck:
-      test: ["CMD", "test", "-s", "/var/lib/turn-dag/descriptor/descriptor.json"]
+      test:
+        - CMD-SHELL
+        - |
+          cd /var/lib/turn-dag || exit 1
+          for f in descriptor/descriptor.json checkpoints/checkpoint.cbor; do
+            [ -s "$$f" ] && [ "$$f" -nt /tmp/fleet-start ] || exit 1
+          done
       interval: 10s
       timeout: 3s
       retries: 6

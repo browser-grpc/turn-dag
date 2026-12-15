@@ -54,12 +54,12 @@ if [ -c /dev/net/tun ]; then
   INDEX_SIGNER="$(./target/debug/turn-dag-node index-sign --index /tmp/fleet-index.json --seed-file /tmp/index-seed.hex --out /tmp/fleet-index.json.cbor | grep -o 'signer=[0-9a-f]*' | cut -d= -f2)"
   export SIGNED_INDEX_FILE=/tmp/fleet-index.json.cbor
   export SIGNED_INDEX_SIGNER="$INDEX_SIGNER"
-  ./target/debug/turn-dag-node serve-grpc --descriptor-out /tmp/grpc-descriptor.json \
+  ./target/debug/turn-dag-node serve-grpc --configure-tun --descriptor-out /tmp/grpc-descriptor.json \
     --checkpoint-seed-file /tmp/checkpoint-seed.hex --checkpoint-out /tmp/grpc-checkpoint.cbor --checkpoint-interval-secs 1 \
     --user browser-test-user --pass browser-test-secret >/tmp/grpc-server.log 2>&1 &
   GRPC_PID=$!
   sleep 2
-  if kill -0 "$GRPC_PID" 2>/dev/null && ip addr add 10.99.1.2/24 dev turndag1 2>/dev/null && ip link set turndag1 up 2>/dev/null && [ -f /tmp/grpc-descriptor.json ]; then
+  if kill -0 "$GRPC_PID" 2>/dev/null && ip -4 addr show dev turndag1 2>/dev/null | grep -q "inet 10.99.1.2/24 " && [ -f /tmp/grpc-descriptor.json ]; then
     export TURN_TCP_URL="turn:10.99.1.1:3478?transport=tcp"
     export GRPC_DESCRIPTOR_FILE=/tmp/grpc-descriptor.json
     export CHECKPOINT_FILE=/tmp/grpc-checkpoint.cbor

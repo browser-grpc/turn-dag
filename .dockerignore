@@ -1,2 +1,14 @@
 target
 .git
+
+deploy/state
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+deploy/fleet.inventory*
+!deploy/fleet.inventory.example
+**/node_modules
+**/*.tar.gz
+deploy/index.env
+deploy/backups
+fleet-index

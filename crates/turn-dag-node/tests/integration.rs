@@ -353,3 +353,106 @@ fn burn_gate_end_to_end_cli_ticket_to_wire() {
         other => panic!("forged ticket must 401, got {other:?}"),
     }
 }
+
+#[test]
+fn cli_relaypass_commits_redemption_and_enforces_bond_quota_across_restarts() {
+    let dir = std::env::temp_dir().join(format!("td-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("ledger.cbor");
+    let run = |command| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_turn-dag-node"))
+            .args([command, "--state-file"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    assert!(run("relaypass").status.success());
+    let status = run("status");
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("redeemed_burns=1"));
+    let before = std::fs::read(&path).unwrap();
+    let blocked = run("relaypass");
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("UserQuotaExceeded"));
+    assert!(blocked.stdout.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut node = Node::load_state("relay", wallet(9), &path).unwrap();
+    let alice = wallet(1);
+    let (bond, _) = node.mint_for(&alice, 1, 1100).unwrap();
+    node.bond_lock(bond, &alice).unwrap();
+    node.save_state(&path).unwrap();
+    assert!(run("relaypass").status.success());
+    assert!(String::from_utf8_lossy(&run("status").stdout).contains("redeemed_burns=2"));
+    std::fs::write(&path, b"truncated").unwrap();
+    assert!(!run("relaypass").status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), b"truncated");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn acknowledged_allocation_counts_against_quota_after_process_kill() {
+    use std::io::{BufRead, BufReader};
+    use std::net::UdpSocket;
+    use std::process::{Child, Command, Stdio};
+    use turn_dag_turn::wire::{attr_type, method, Class, StunMessage};
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("td-udp-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("wire.cbor");
+    let allocate = |client: &UdpSocket| {
+        let mut server = Server(
+            Command::new(env!("CARGO_BIN_EXE_turn-dag-node"))
+                .args([
+                    "serve-udp",
+                    "--addr",
+                    "127.0.0.1:0",
+                    "--total-quota",
+                    "1",
+                    "--state-file",
+                ])
+                .arg(&path)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let reader = BufReader::new(server.0.stdout.take().unwrap());
+        let line = reader
+            .lines()
+            .map_while(Result::ok)
+            .find(|line| line.contains("listening addr="))
+            .unwrap();
+        let addr = line
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("addr="))
+            .unwrap();
+        let mut request = StunMessage::new(method::ALLOCATE, Class::Request, [3; 12]);
+        request.push_attr(attr_type::REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        client.send_to(&request.encode(), addr).unwrap();
+        let mut buf = [0; 2048];
+        let n = client.recv(&mut buf).unwrap();
+        drop(server);
+        StunMessage::decode(&buf[..n]).unwrap()
+    };
+
+    let first = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(allocate(&first).class, Class::Success);
+    let rejected = allocate(&second);
+    assert_eq!(rejected.class, Class::Error);
+    assert_eq!(
+        &rejected.attr(attr_type::ERROR_CODE).unwrap()[2..4],
+        &[4, 86]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

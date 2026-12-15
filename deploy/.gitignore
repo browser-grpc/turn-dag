@@ -1,3 +1,10 @@
 state/
 .env
 .env.bak
+
+.maintenance.lock
+.env.new
+index.env
+fleet.inventory
+fleet.inventory.bak
+fleet-index.json*

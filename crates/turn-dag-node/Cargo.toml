@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+turn-dag-snapshot = { path = "../turn-dag-snapshot" }
 turn-dag-element = { path = "../turn-dag-element" }
 turn-dag-wallet = { path = "../turn-dag-wallet" }
 turn-dag-ledger = { path = "../turn-dag-ledger" }

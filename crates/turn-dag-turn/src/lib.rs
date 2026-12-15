@@ -319,6 +319,7 @@ pub struct TurnIssuer<'a> {
     secret: Vec<u8>,
     policy: AllocationPolicy,
     checker: &'a dyn BurnConfirmation,
+    dedicated_peer: Option<IpAddr>,
     challenges: HashMap<[u8; 16], TurnPowChallenge>,
     used_challenges: std::collections::HashSet<[u8; 16]>,
     /// Burns already redeemed for a relay pass (one burn = one pass,
@@ -340,6 +341,7 @@ impl<'a> TurnIssuer<'a> {
             secret,
             policy,
             checker,
+            dedicated_peer: None,
             challenges: HashMap::new(),
             used_challenges: Default::default(),
             spent_burns: Default::default(),
@@ -347,6 +349,12 @@ impl<'a> TurnIssuer<'a> {
             user_tickets: HashMap::new(),
             counter: 0,
         }
+    }
+
+    /// Match a relay restricted to the operator's single embedded upstream.
+    pub fn for_dedicated_peer(mut self, peer: IpAddr) -> Self {
+        self.dedicated_peer = Some(peer);
+        self
     }
 
     pub fn policy(&self) -> &AllocationPolicy {
@@ -441,7 +449,10 @@ impl<'a> TurnIssuer<'a> {
         if req.transport == Transport::Tcp && self.policy.no_tcp_relay {
             return err(403, RedeemError::TcpRelayDenied);
         }
-        if is_denied_peer_ip(req.peer_ip) {
+        if self.dedicated_peer.map_or_else(
+            || is_denied_peer_ip(req.peer_ip),
+            |peer| peer != req.peer_ip,
+        ) {
             return err(403, RedeemError::DeniedPeerIp);
         }
         // Burn must have reached confirmation weight.
@@ -694,9 +705,7 @@ impl IssuerState {
 
     /// Atomically write the CBOR snapshot to `path` (tmp + rename).
     pub fn save_file(&self, path: &std::path::Path) -> Result<(), String> {
-        let tmp = path.with_extension("cbor.tmp");
-        std::fs::write(&tmp, self.to_cbor()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        turn_dag_snapshot::replace(path, &self.to_cbor()).map_err(|e| e.to_string())
     }
 
     /// Load issuer state written by `save_file`.

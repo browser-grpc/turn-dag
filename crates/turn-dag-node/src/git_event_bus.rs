@@ -478,6 +478,12 @@ impl GitEventBusBroker {
     /// broker showing a different branch cannot also satisfy a
     /// trusted checkpoint for a later sequence.
     pub fn signed_checkpoint(&self, signer: &HotWallet) -> Result<Vec<u8>, String> {
+        self.signed_checkpoint_with_seq(signer)
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Return the sequence and signed bytes from the same locked snapshot.
+    pub fn signed_checkpoint_with_seq(&self, signer: &HotWallet) -> Result<(u64, Vec<u8>), String> {
         let mut state = self.state.lock().unwrap();
         let history = import_events(&self.repo, &self.branch, &[], 0, 0)?;
         if let Some(max_seq) = history.iter().map(|event| event.seq).max() {
@@ -495,10 +501,13 @@ impl GitEventBusBroker {
             signer_pubkey: serde_bytes::ByteBuf::from(signer.public_key().to_vec()),
         });
         let signature = signer.sign(&core);
-        Ok(cbor(&CheckpointEnvelope {
-            core: serde_bytes::ByteBuf::from(core),
-            signature: serde_bytes::ByteBuf::from(signature),
-        }))
+        Ok((
+            state.seq,
+            cbor(&CheckpointEnvelope {
+                core: serde_bytes::ByteBuf::from(core),
+                signature: serde_bytes::ByteBuf::from(signature),
+            }),
+        ))
     }
 
     pub fn stats(&self) -> GitEventBusStats {
@@ -804,7 +813,7 @@ mod tests {
         let repo = temp_repo("checkpoint");
         let broker = GitEventBusBroker::open(&repo).unwrap();
         let operator = HotWallet::generate(&[96u8; 32]).unwrap();
-        let empty = broker.signed_checkpoint(&operator).unwrap();
+        let (empty_seq, empty) = broker.signed_checkpoint_with_seq(&operator).unwrap();
         let checked = verify_branch_checkpoint(&empty, Some(operator.address())).unwrap();
         assert_eq!(checked.last_seq, 0);
         assert_eq!(checked.event_count, 0);
@@ -820,10 +829,13 @@ mod tests {
                 &publisher(&wallet),
             )
             .unwrap();
-        let checkpoint = broker.signed_checkpoint(&operator).unwrap();
+        assert_eq!(empty_seq, 0);
+        assert_ne!(empty_seq, broker.stats().last_seq);
+        let (seq, checkpoint) = broker.signed_checkpoint_with_seq(&operator).unwrap();
         let checked = verify_branch_checkpoint(&checkpoint, Some(operator.address())).unwrap();
         assert_eq!(checked.branch, EVENT_LOG_BRANCH);
         assert_eq!(checked.last_seq, 1);
+        assert_eq!(seq, checked.last_seq);
         assert_eq!(checked.event_count, 1);
         assert_ne!(checked.head, "0".repeat(40));
 

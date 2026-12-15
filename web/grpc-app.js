@@ -93,12 +93,9 @@ window.__grpcEchoAuto = async (message, opts = {}) => {
   return { ...result, indexAgeSecs: age, indexSigner };
 };
 
-// Index-driven issuance + dial: select a node, ask the caller's
-// redeem transport for a credential *at that node*, and on a
-// quota/redeem failure move to the next candidate instead of
-// failing the whole flow. The redeem transport is deployment-
-// specific (REST redeem, stdio oracle, ...); this owns the
-// selection/retry policy and the final dial.
+// Only a definite refusal permits a new redemption. A lost response
+// may already have consumed a pass, as has any successful issuance.
+const quotaRefusals = new Set(['UserQuotaExceeded', 'TotalQuotaExceeded', 'BpsCapacityExceeded']);
 window.__grpcIssueAndEchoViaIndex = async (index, redeemForNode, message, nowSecs) => {
   const now = typeof nowSecs === 'number' ? nowSecs : Math.floor(Date.now() / 1000);
   const candidates = rankNodes(index, now);
@@ -110,33 +107,34 @@ window.__grpcIssueAndEchoViaIndex = async (index, redeemForNode, message, nowSec
     try {
       issued = await redeemForNode(node);
     } catch (e) {
+      if (e?.safeToRetry !== true && !quotaRefusals.has(e?.code ?? e?.message)) throw e;
       lastError = e;
       continue;
     }
-    try {
-      const channel = await rendezvousChannel(node.descriptor, {
-        iceServers: [{ urls: issued.turnUrl || node.turnUrl, username: issued.username, credential: issued.credential }],
-        iceTransportPolicy: 'relay',
-        timeoutMs: 8000,
-      });
-      try {
-        const client = new EchoClient(channel);
-        const resp = await client.unary(new EchoRequest({ message, count: 0 }));
-        return {
-          message: resp.message,
-          node: node.name,
-          tried,
-          pairType: await pairType(channel.peerConnection),
-        };
-      } finally {
-        channel.closeRendezvous();
-      }
-    } catch (e) {
-      lastError = e;
-    }
+    return dialEcho(node, tried, issued.turnUrl || node.turnUrl, issued.username, issued.credential, message, 8000);
   }
   throw new Error(`issuance failed on all index nodes (tried=${tried.join(',') || 'none'}): ${lastError?.message || 'no candidates'}`);
 };
+
+async function dialEcho(node, tried, turnUrl, username, credential, message, timeoutMs) {
+  const channel = await rendezvousChannel(node.descriptor, {
+    iceServers: [{ urls: turnUrl, username, credential }],
+    iceTransportPolicy: 'relay',
+    timeoutMs,
+  });
+  try {
+    const client = new EchoClient(channel);
+    const resp = await client.unary(new EchoRequest({ message, count: 0 }));
+    return {
+      message: resp.message,
+      node: node.name,
+      tried,
+      pairType: await pairType(channel.peerConnection),
+    };
+  } finally {
+    channel.closeRendezvous();
+  }
+}
 
 // Dial Echo through the fleet node index: rank verified-beacon
 // nodes (least loaded first), probe each by actually dialing,
@@ -151,23 +149,7 @@ window.__grpcEchoViaIndex = async (index, defaultTurnUrl, username, credential, 
   for (const node of candidates) {
     tried.push(node.name);
     try {
-      const channel = await rendezvousChannel(node.descriptor, {
-        iceServers: [{ urls: node.turnUrl || defaultTurnUrl, username, credential }],
-        iceTransportPolicy: 'relay',
-        timeoutMs,
-      });
-      try {
-        const client = new EchoClient(channel);
-        const resp = await client.unary(new EchoRequest({ message, count: 0 }));
-        return {
-          message: resp.message,
-          node: node.name,
-          tried,
-          pairType: await pairType(channel.peerConnection),
-        };
-      } finally {
-        channel.closeRendezvous();
-      }
+      return await dialEcho(node, tried, node.turnUrl || defaultTurnUrl, username, credential, message, timeoutMs);
     } catch (e) {
       lastError = e;
     }

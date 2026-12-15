@@ -1231,6 +1231,7 @@ dependencies = [
  "serde_bytes",
  "sha3 0.10.9",
  "turn-dag-element",
+ "turn-dag-snapshot",
  "turn-dag-wallet",
 ]
 
@@ -1260,8 +1261,16 @@ dependencies = [
  "turn-dag-element",
  "turn-dag-ledger",
  "turn-dag-minter",
+ "turn-dag-snapshot",
  "turn-dag-turn",
  "turn-dag-wallet",
+]
+
+[[package]]
+name = "turn-dag-snapshot"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1283,6 +1292,7 @@ dependencies = [
  "sha2",
  "smoltcp",
  "turn-dag-minter",
+ "turn-dag-snapshot",
  "turn-dag-wallet",
 ]
 

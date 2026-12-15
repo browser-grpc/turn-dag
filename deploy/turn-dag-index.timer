@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish turn-dag beacons before their 60 second expiry
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=20s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

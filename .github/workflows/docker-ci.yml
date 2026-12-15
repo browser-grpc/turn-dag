@@ -8,3 +8,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build --target ci -t turn-dag:ci .
       - run: docker run --rm turn-dag:ci ci
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: docker build --target run -t turn-dag:rehearsal .
+      - run: ./deploy/rehearse-two-host.sh turn-dag:rehearsal

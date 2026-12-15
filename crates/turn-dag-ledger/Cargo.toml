@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+turn-dag-snapshot = { path = "../turn-dag-snapshot" }
 serde = { version = "1", features = ["derive"] }
 ciborium = "0.2"
 serde_bytes = "0.11"

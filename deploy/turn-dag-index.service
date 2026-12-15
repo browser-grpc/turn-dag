@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the signed turn-dag fleet index
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/turn-dag/deploy
+EnvironmentFile=/opt/turn-dag/deploy/index.env
+ExecStartPre=/bin/sh -ec 'test -n "$$INDEX_SIGN_IMAGE" && test -f "$$INDEX_SIGN_SEED_FILE"'
+ExecStartPre=/usr/bin/mkdir -p /opt/turn-dag/fleet-index
+ExecStart=/opt/turn-dag/deploy/control.sh index /opt/turn-dag/fleet-index/fleet-index.json
+TimeoutStartSec=45

@@ -33,11 +33,13 @@ RUN test -f docs/bond-contract-fraud-proof-spec.pdf \
 
 # ---------- test (fmt + clippy + full test suite) ----------
 FROM build AS test
+RUN apt-get update && apt-get install -y --no-install-recommends python3-minimal && rm -rf /var/lib/apt/lists/*
 RUN test -s docs/bond-contract-fraud-proof-spec.pdf \
     && grep -q "Apache" LICENSE \
     && cargo fmt --all -- --check \
     && cargo clippy --workspace --all-targets -- -D warnings \
     && cargo test --workspace \
+    && sh tests/fleet.sh \
     && echo "test: PASS"
 
 # ---------- tool (interactive dev shell) ----------
@@ -46,7 +48,7 @@ ENTRYPOINT ["/bin/bash"]
 
 # ---------- run (node binary; arg dispatch in scripts/entrypoint.sh) ----------
 FROM base AS run
-# iproute2: fleet-serve.sh configures the TUN host address in-container.
+# iproute2: serve-grpc --configure-tun configures the TUN host address in-container.
 RUN apt-get update && apt-get install -y --no-install-recommends iproute2 \
     && rm -rf /var/lib/apt/lists/*
 RUN cargo build --release -p turn-dag-node \

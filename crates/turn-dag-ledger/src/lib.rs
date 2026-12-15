@@ -695,10 +695,8 @@ impl Ledger {
 
     /// Atomically write the CBOR snapshot to `path` (tmp + rename).
     pub fn save_file(&self, path: &std::path::Path) -> Result<(), SnapshotError> {
-        let tmp = path.with_extension("cbor.tmp");
-        std::fs::write(&tmp, self.to_cbor())
-            .map_err(|e| SnapshotError::Malformed(e.to_string()))?;
-        std::fs::rename(&tmp, path).map_err(|e| SnapshotError::Malformed(e.to_string()))
+        turn_dag_snapshot::replace(path, &self.to_cbor())
+            .map_err(|e| SnapshotError::Malformed(e.to_string()))
     }
 
     /// Load a ledger snapshot written by `save_file`.
@@ -710,7 +708,10 @@ impl Ledger {
     /// Load the snapshot at `path`, or start a fresh ledger for
     /// `origin` when the file does not exist yet.
     pub fn load_or_new(path: &std::path::Path, origin: PqAddress) -> Result<Self, SnapshotError> {
-        if path.exists() {
+        if path
+            .try_exists()
+            .map_err(|e| SnapshotError::Malformed(e.to_string()))?
+        {
             let ledger = Self::load_file(path)?;
             if ledger.origin != origin {
                 return Err(SnapshotError::OriginMismatch);

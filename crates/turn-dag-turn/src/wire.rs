@@ -434,9 +434,7 @@ impl WireServerState {
 
     /// Atomically write the CBOR snapshot to `path` (tmp + rename).
     pub fn save_file(&self, path: &std::path::Path) -> Result<(), String> {
-        let tmp = path.with_extension("cbor.tmp");
-        std::fs::write(&tmp, self.to_cbor()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        turn_dag_snapshot::replace(path, &self.to_cbor()).map_err(|e| e.to_string())
     }
 
     /// Load wire state written by `save_file`.
@@ -506,6 +504,14 @@ pub fn decode_channel_data(data: &[u8]) -> Option<(u16, &[u8])> {
     Some((chan, &data[4..4 + len]))
 }
 
+type TicketGate = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+struct LiveSnapshot {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+    last_save: std::time::Instant,
+}
+
 /// Minimal TURN server state machine (no relay sockets of its own:
 /// `Forward` tells the stack owner which peer a payload goes to).
 pub struct TurnServer {
@@ -541,6 +547,8 @@ pub struct TurnServer {
     /// ticketed allocations must present sequential re-PoW links
     /// (`SESSION_CHAIN_LINK`) to renew past the freshness interval.
     chain_keeper: Option<crate::SessionChainKeeper>,
+    snapshot: Option<LiveSnapshot>,
+    ticket_gate: Option<TicketGate>,
 }
 impl TurnServer {
     pub fn new(server_ip: IpAddr) -> Self {
@@ -560,6 +568,8 @@ impl TurnServer {
             allowed_peers: Default::default(),
             dedicated_upstream: None,
             chain_keeper: None,
+            snapshot: None,
+            ticket_gate: None,
         }
     }
 
@@ -578,6 +588,68 @@ impl TurnServer {
             .as_ref()
             .map(|k| k.links(ticket))
             .unwrap_or(0)
+    }
+
+    /// Exclusively own the state file for the lifetime of this server.
+    pub fn with_snapshot(mut self, path: &std::path::Path, now: u64) -> Result<Self, String> {
+        let lock = turn_dag_snapshot::writer_lock(path).map_err(|e| format!("lock: {e}"))?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            self.restore_state(WireServerState::load_file(path)?, now);
+            self.expire_allocations(now);
+        }
+        self.export_state().save_file(path)?;
+        self.snapshot = Some(LiveSnapshot {
+            path: path.to_owned(),
+            _lock: lock,
+            last_save: std::time::Instant::now(),
+        });
+        Ok(self)
+    }
+
+    /// Commit allocation and renewal changes before sending a successful reply.
+    pub(crate) fn handle_live(
+        &mut self,
+        data: &[u8],
+        src: SocketAddr,
+        now: u64,
+    ) -> std::io::Result<HandleOutcome> {
+        let outcome = self.handle(data, src, now);
+        if let (Some(_), HandleOutcome::Response(bytes)) = (&self.snapshot, &outcome) {
+            if StunMessage::decode(bytes).is_some_and(|m| {
+                m.class == Class::Success && matches!(m.method, method::ALLOCATE | method::REFRESH)
+            }) {
+                self.save_snapshot()?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn save_snapshot(&mut self) -> std::io::Result<()> {
+        let state = self.export_state();
+        if let Some(snapshot) = &mut self.snapshot {
+            state.save_file(&snapshot.path).map_err(|e| {
+                std::io::Error::other(format!("save {}: {e}", snapshot.path.display()))
+            })?;
+            snapshot.last_save = std::time::Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Byte counters change on every packet. Bound the interval between
+    /// saves without forcing a disk flush on the relay data path.
+    pub(crate) fn checkpoint_if_due(&mut self) -> std::io::Result<()> {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.last_save.elapsed() >= std::time::Duration::from_secs(5))
+        {
+            self.save_snapshot()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expire_allocations(&mut self, now: u64) {
+        self.allocations.retain(|_, a| a.expires_at > now);
     }
 
     /// Export durable wire state (next relay port, burn-ticket
@@ -709,6 +781,28 @@ impl TurnServer {
         });
         self
     }
+    /// Only consult the committed ledger after REST integrity verification.
+    pub fn with_paid_auth(
+        mut self,
+        secret: [u8; 32],
+        gate: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.ticket_gate = Some(Box::new(gate));
+        self.with_rest_auth(secret.to_vec())
+    }
+
+    fn allocation_limit(&self, msg: &StunMessage, now: u64) -> u64 {
+        if self.ticket_gate.is_none() {
+            return self.max_lifetime_secs;
+        }
+        msg.attr(attr_type::USERNAME)
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(crate::parse_username)
+            .map_or(0, |(expiry, _)| {
+                expiry.saturating_sub(now).min(self.max_lifetime_secs)
+            })
+    }
+
     /// Enable the burn gate: REST tickets must have been minted after
     /// a confirmed burn (issuer-side gate). The operator supplies the
     /// ticket IDs issued by TurnIssuer::handle_post_redeem.
@@ -758,7 +852,7 @@ impl TurnServer {
             let Some((expiry, ticket)) = crate::parse_username(user) else {
                 return Err(self.challenge(msg));
             };
-            if now > expiry {
+            if now >= expiry {
                 return Err(self.challenge(msg));
             }
             // Burn gate: only tickets minted after a confirmed burn.
@@ -769,6 +863,11 @@ impl TurnServer {
             }
             if let Some(key) = self.auth_key(msg) {
                 if verify_integrity(raw, &key) {
+                    if let Some(gate) = &self.ticket_gate {
+                        if msg.method == method::ALLOCATE && !gate(user) {
+                            return Err(self.challenge(msg));
+                        }
+                    }
                     return Ok(Some(key));
                 }
             }
@@ -823,7 +922,7 @@ impl TurnServer {
         let Some(msg) = StunMessage::decode(data) else {
             return HandleOutcome::Drop;
         };
-        self.allocations.retain(|_, a| a.expires_at > now);
+        self.expire_allocations(now);
         // Long-term auth on every TURN method (Binding is exempt).
         let auth_key = if msg.method != method::BINDING && msg.class == Class::Request {
             match self.check_auth(data, &msg, now) {
@@ -833,6 +932,21 @@ impl TurnServer {
         } else {
             None
         };
+        if self.ticket_gate.is_some()
+            && msg.class == Class::Request
+            && msg.method != method::BINDING
+        {
+            if let Some(a) = self.allocations.get(&src) {
+                let ticket = msg
+                    .attr(attr_type::USERNAME)
+                    .and_then(|u| std::str::from_utf8(u).ok())
+                    .and_then(crate::parse_username)
+                    .map(|(_, id)| id);
+                if a.ticket != ticket {
+                    return self.respond(err_response(&msg, 441, "Wrong Credentials"), &msg);
+                }
+            }
+        }
         let out = self.dispatch(&msg, src, now);
         // Sign successful/error responses when auth is in use.
         if let (Some(key), HandleOutcome::Response(bytes)) = (auth_key, &out) {
@@ -874,6 +988,7 @@ impl TurnServer {
         }
     }
     fn on_allocate(&mut self, msg: &StunMessage, src: SocketAddr, now: u64) -> HandleOutcome {
+        let limit = self.allocation_limit(msg, now);
         if std::env::var_os("TURN_DEBUG").is_some() {
             eprintln!(
                 "turn-alloc from {src} has_alloc={} relayed={:?}",
@@ -906,10 +1021,7 @@ impl TurnServer {
                 xor_addr(src, &msg.transaction),
             );
             r.push_attr(attr_type::SOFTWARE, b"turn-dag".to_vec());
-            r.push_attr(
-                attr_type::LIFETIME,
-                (self.max_lifetime_secs as u32).to_be_bytes().to_vec(),
-            );
+            r.push_attr(attr_type::LIFETIME, (limit as u32).to_be_bytes().to_vec());
             return self.respond(r, msg);
         }
         // total-quota (486 when full) + one live allocation per
@@ -935,7 +1047,7 @@ impl TurnServer {
             src,
             Allocation {
                 relayed,
-                expires_at: now + self.max_lifetime_secs,
+                expires_at: now + limit,
                 permissions: HashSet::new(),
                 channels: HashMap::new(),
                 bytes: 0,
@@ -954,18 +1066,16 @@ impl TurnServer {
             xor_addr(src, &msg.transaction),
         );
         r.push_attr(attr_type::SOFTWARE, b"turn-dag".to_vec());
-        r.push_attr(
-            attr_type::LIFETIME,
-            (self.max_lifetime_secs as u32).to_be_bytes().to_vec(),
-        );
+        r.push_attr(attr_type::LIFETIME, (limit as u32).to_be_bytes().to_vec());
         self.respond(r, msg)
     }
     fn on_refresh(&mut self, msg: &StunMessage, src: SocketAddr, now: u64) -> HandleOutcome {
+        let limit = self.allocation_limit(msg, now);
         let lifetime = msg
             .attr(attr_type::LIFETIME)
             .filter(|v| v.len() >= 4)
             .map(|v| u32::from_be_bytes(v[..4].try_into().unwrap()) as u64)
-            .unwrap_or(self.max_lifetime_secs);
+            .unwrap_or(limit);
         if lifetime == 0 {
             let removed = self.allocations.remove(&src);
             if let (Some(keeper), Some(a)) = (&mut self.chain_keeper, &removed) {
@@ -993,16 +1103,14 @@ impl TurnServer {
                 }
             }
             let a = self.allocations.get_mut(&src).unwrap();
-            a.expires_at = now + lifetime.min(self.max_lifetime_secs);
+            a.expires_at = now + lifetime.min(limit);
         } else {
             return self.respond(err_response(msg, 437, "Allocation Mismatch"), msg);
         }
         let mut r = StunMessage::new(method::REFRESH, Class::Success, msg.transaction);
         r.push_attr(
             attr_type::LIFETIME,
-            (lifetime.min(self.max_lifetime_secs) as u32)
-                .to_be_bytes()
-                .to_vec(),
+            (lifetime.min(limit) as u32).to_be_bytes().to_vec(),
         );
         self.respond(r, msg)
     }
@@ -1348,6 +1456,33 @@ mod tests {
     }
 
     #[test]
+    fn paid_gate_requires_committed_username_and_caps_lifetime() {
+        let secret = [8; 32];
+        let mut s = server().with_paid_auth(secret, |name| name == "105:pow:paid");
+        let request = |method, user: &str| {
+            let mut m = StunMessage::new(method, Class::Request, txn());
+            m.push_attr(attr_type::REQUESTED_TRANSPORT, vec![17, 0, 0, 0]);
+            m.push_attr(attr_type::USERNAME, user.as_bytes().to_vec());
+            let pass = crate::credential_password(&secret, user);
+            sign_wire(m, Some(&integrity_key(user, "turn-dag", &pass)))
+        };
+        let refused =
+            decode_ok(s.handle(&request(method::ALLOCATE, "105:pow:unknown"), client(), 100));
+        assert_eq!(error_code(&refused), Some(401));
+        for (method, now) in [(method::ALLOCATE, 100), (method::REFRESH, 103)] {
+            let r = decode_ok(s.handle(&request(method, "105:pow:paid"), client(), now));
+            assert_eq!(r.class, Class::Success);
+            assert_eq!(
+                r.attr(attr_type::LIFETIME).unwrap(),
+                &((105 - now) as u32).to_be_bytes()
+            );
+        }
+        let expired =
+            decode_ok(s.handle(&request(method::ALLOCATE, "105:pow:paid"), client(), 105));
+        assert_eq!(error_code(&expired), Some(401));
+    }
+
+    #[test]
     fn total_quota_486_and_ticket_single_allocation() {
         let mut s = server().with_max_allocations(2);
         let c2: SocketAddr = "203.0.113.8:5000".parse().unwrap();
@@ -1447,6 +1582,36 @@ mod tests {
         );
         assert_eq!(s.allocation_count(), 0);
         assert_eq!(s.session_chain_links("ticketchain1"), 0);
+    }
+
+    #[test]
+    fn live_commit_survives_restart_and_save_failure_withholds_reply() {
+        let dir = std::env::temp_dir().join(format!("td-live-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wire.cbor");
+        let mut live = server().with_snapshot(&path, 100).unwrap();
+        #[cfg(unix)]
+        assert!(server().with_snapshot(&path, 100).is_err());
+        let reply = live.handle_live(&allocate_req(), client(), 100).unwrap();
+        assert_eq!(decode_ok(reply).class, Class::Success);
+        drop(live);
+        let mut back = server().with_snapshot(&path, 101).unwrap();
+        assert_eq!(back.allocation_count(), 1);
+        let mut delete = StunMessage::new(method::REFRESH, Class::Request, txn());
+        delete.push_attr(attr_type::LIFETIME, 0u32.to_be_bytes().to_vec());
+        back.handle_live(&delete.encode(), client(), 101).unwrap();
+        assert!(WireServerState::load_file(&path)
+            .unwrap()
+            .allocations
+            .is_empty());
+        // Simulate a failed rename, including when running as root.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        back.snapshot.as_mut().unwrap().last_save -= std::time::Duration::from_secs(6);
+        assert!(back.checkpoint_if_due().is_err());
+        assert!(back.handle_live(&allocate_req(), client(), 102).is_err());
+        drop(back);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

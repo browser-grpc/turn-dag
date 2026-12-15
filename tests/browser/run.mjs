@@ -21,6 +21,7 @@
 // failures are FAIL, and at least MIN_PASS (default 10) sub-tests must
 // PASS. Elsewhere they SKIP so loopback-only sandboxes stay green.
 import { firefox, chromium, webkit } from 'playwright';
+import { testIssuanceRetries } from './issuance.mjs';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import dgram from 'node:dgram';
@@ -891,6 +892,13 @@ try {
       continue;
     }
     try {
+      if (name === 'chromium') {
+        const page = await browser.newPage();
+        await page.goto(`http://localhost:${pagePort}/wallet-app/grpc.html`);
+        await page.evaluate(testIssuanceRetries);
+        await page.close();
+        record('grpc:issuance-retries', 'PASS', 'only definite refusals allow reselection');
+      }
       const ctx1 = await browser.newContext();
       const ctx2 = await browser.newContext();
       const page1 = await ctx1.newPage();

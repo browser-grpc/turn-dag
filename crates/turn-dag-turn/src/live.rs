@@ -111,6 +111,7 @@ impl LiveUdpTurnServer {
     }
 
     pub fn serve_once(&mut self) -> io::Result<bool> {
+        self.server.checkpoint_if_due()?;
         if self.drain_relay_sockets()? {
             // Still fall through to the control socket below (its
             // 250ms timeout bounds relay-ingress latency).
@@ -131,7 +132,7 @@ impl LiveUdpTurnServer {
                 crate::wire::hex_preview(&buf[..n])
             );
         }
-        let outcome = self.server.handle(&buf[..n], src, Self::now());
+        let outcome = self.server.handle_live(&buf[..n], src, Self::now())?;
         if std::env::var_os("TURN_DEBUG").is_some() {
             match &outcome {
                 HandleOutcome::Response(b) if std::env::var_os("TURN_DUMP_RESP").is_some() => {
@@ -256,7 +257,7 @@ pub fn serve_tls_stream<S: Read + Write>(
                 idle_rounds = 0;
                 buf.extend_from_slice(&chunk[..n]);
                 while let Some(frame) = take_frame(&mut buf) {
-                    match turn.handle(&frame, src, now_secs()) {
+                    match turn.handle_live(&frame, src, now_secs())? {
                         HandleOutcome::Response(bytes) => {
                             tls.write_app(&bytes)?;
                         }
@@ -282,6 +283,9 @@ pub fn serve_tls_stream<S: Read + Write>(
     }
     Ok(())
 }
+
+// One smoltcp listener is consumed per handshake until the next poll.
+const LISTENER_POOL: usize = 8;
 
 struct TlsConn {
     handle: smoltcp::iface::SocketHandle,
@@ -338,17 +342,17 @@ impl<D: Device> LiveTlsTurnServer<D> {
         let mut srv = Self {
             stack,
             config: Some(config),
+            alloc_counter: Arc::new(std::sync::atomic::AtomicUsize::new(turn.allocation_count())),
             turn,
             listeners: Vec::new(),
             port,
             conns: Vec::new(),
             relay_sockets: Default::default(),
             now_ms: 0,
-            alloc_counter: Default::default(),
         };
         // A pool of listening sockets: one smoltcp listener captures
         // a single SYN, so simultaneous connects would otherwise RST.
-        for _ in 0..4 {
+        for _ in 0..LISTENER_POOL {
             let h = srv.stack.add_tcp_socket();
             srv.stack
                 .tcp_listen(h, port)
@@ -365,15 +369,15 @@ impl<D: Device> LiveTlsTurnServer<D> {
         let mut srv = Self {
             stack,
             config: None,
+            alloc_counter: Arc::new(std::sync::atomic::AtomicUsize::new(turn.allocation_count())),
             turn,
             listeners: Vec::new(),
             port,
             conns: Vec::new(),
             relay_sockets: Default::default(),
             now_ms: 0,
-            alloc_counter: Default::default(),
         };
-        for _ in 0..4 {
+        for _ in 0..LISTENER_POOL {
             let h = srv.stack.add_tcp_socket();
             srv.stack
                 .tcp_listen(h, port)
@@ -425,6 +429,8 @@ impl<D: Device> LiveTlsTurnServer<D> {
     /// One service round: poll the stack, accept new TLS connections,
     /// pump ciphertext/plaintext both ways. Ok(false) when idle.
     pub fn serve_once(&mut self) -> io::Result<bool> {
+        self.turn.expire_allocations(now_secs());
+        self.turn.checkpoint_if_due()?;
         self.alloc_counter.store(
             self.turn.allocation_count(),
             std::sync::atomic::Ordering::Relaxed,
@@ -514,7 +520,7 @@ impl<D: Device> LiveTlsTurnServer<D> {
                         .unwrap_or_else(|| format!("channeldata/other len={}", frame.len()));
                     eprintln!("turn-tcp frame from {src}: {desc}");
                 }
-                match self.turn.handle(&frame, src, now_secs()) {
+                match self.turn.handle_live(&frame, src, now_secs())? {
                     HandleOutcome::Response(bytes) => outputs.push((None, idx, bytes)),
                     HandleOutcome::Forward { peer, data } => outputs.push((Some(peer), idx, data)),
                     HandleOutcome::ForwardExternal {
@@ -832,10 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_server_two_simultaneous_syns_both_answered() {
-        // Listener pool: two SYNs from different clients in the same
-        // poll window must both get SYN-ACKs (a single listening
-        // socket would RST the second).
+    fn tls_server_answers_simultaneous_handshakes() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let rc = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let scfg = crate::tls::server_config(
@@ -846,22 +849,16 @@ mod tests {
         let stack = UserSpaceStack::new(IpAddress::v4(10, 99, 0, 1), 24, crate::TURN_PORT);
         let turn = TurnServer::new("10.99.0.1".parse::<IpAddr>().unwrap());
         let mut srv = LiveTlsTurnServer::new(stack, scfg, turn, 5349).unwrap();
-        srv.stack.device.inject(craft_tcp(
-            [10, 99, 0, 2],
-            [10, 99, 0, 1],
-            40001,
-            5349,
-            100,
-            &[],
-        ));
-        srv.stack.device.inject(craft_tcp(
-            [10, 99, 0, 2],
-            [10, 99, 0, 1],
-            40002,
-            5349,
-            200,
-            &[],
-        ));
+        for port in 40001..=40008 {
+            srv.stack.device.inject(craft_tcp(
+                [10, 99, 0, 2],
+                [10, 99, 0, 1],
+                port,
+                5349,
+                100,
+                &[],
+            ));
+        }
         srv.serve_once().unwrap();
         srv.serve_once().unwrap();
         let synacks = srv
@@ -871,7 +868,7 @@ mod tests {
             .iter()
             .filter(|p| p.len() > 33 && p[9] == 6 && (p[33] & 0x12) == 0x12)
             .count();
-        assert_eq!(synacks, 2, "both simultaneous SYNs answered");
+        assert_eq!(synacks, 8, "all simultaneous SYNs answered");
     }
 
     #[test]

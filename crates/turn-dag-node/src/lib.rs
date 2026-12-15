@@ -34,13 +34,29 @@ pub struct Node {
     pub ledger: Ledger,
     pub wallet: HotWallet,
     /// Active relay-pass expiry times per user (bond-priced quota).
+    tickets: Vec<PaidTicket>,
     active_passes: std::collections::HashMap<PqAddress, Vec<u64>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct NodeStateWire {
+    #[serde(default)]
+    tickets: Vec<PaidTicket>,
     ledger: serde_bytes::ByteBuf,
     active_passes: Vec<(serde_bytes::ByteArray<20>, Vec<u64>)>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PaidTicket {
+    burn: [u8; 32],
+    username: String,
+    expires_at: u64,
+}
+
+pub struct FleetPolicy {
+    pub secret: [u8; 32],
+    pub upstream: std::net::IpAddr,
+    pub capacity: usize,
 }
 
 impl Node {
@@ -56,6 +72,7 @@ impl Node {
             name: name.into(),
             ledger,
             wallet,
+            tickets: Vec::new(),
             active_passes: Default::default(),
         }
     }
@@ -71,6 +88,7 @@ impl Node {
             .collect();
         active.sort_by_key(|(a, _)| a.0);
         let wire = NodeStateWire {
+            tickets: self.tickets.clone(),
             ledger: serde_bytes::ByteBuf::from(self.ledger.to_cbor()),
             active_passes: active
                 .into_iter()
@@ -79,9 +97,7 @@ impl Node {
         };
         let mut bytes = Vec::new();
         ciborium::into_writer(&wire, &mut bytes).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("cbor.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        turn_dag_snapshot::replace(path, &bytes).map_err(|e| e.to_string())
     }
 
     /// Restore a node saved by `save_state`. The snapshot's ledger
@@ -102,6 +118,10 @@ impl Node {
             ));
         }
         let mut node = Self::from_wallet(name, wallet);
+        if wire.tickets.iter().any(|t| !ledger.is_redeemed(&t.burn)) {
+            return Err("ticket without redeemed burn".into());
+        }
+        node.tickets = wire.tickets;
         node.ledger = ledger;
         node.active_passes = wire
             .active_passes
@@ -117,7 +137,7 @@ impl Node {
         wallet: HotWallet,
         path: &std::path::Path,
     ) -> Result<Self, String> {
-        if path.exists() {
+        if path.try_exists().map_err(|e| e.to_string())? {
             Self::load_state(name, wallet, path)
         } else {
             Ok(Self::from_wallet(name, wallet))
@@ -178,6 +198,59 @@ impl Node {
         peer_ip: std::net::IpAddr,
         now: u64,
     ) -> Result<turn_dag_turn::TurnCredential, String> {
+        self.redeem(receipt, user, client_ip, peer_ip, now, None)
+    }
+
+    pub fn paid_pass(
+        mut self,
+        element: ElementId,
+        owner: &HotWallet,
+        client: std::net::IpAddr,
+        now: u64,
+        policy: &FleetPolicy,
+    ) -> Result<(Self, turn_dag_turn::TurnCredential), String> {
+        self.tickets.retain(|t| t.expires_at > now);
+        if self.tickets.len() >= policy.capacity {
+            return Err("TotalQuotaExceeded".into());
+        }
+        // Stage both operations in memory. The caller commits only on success.
+        let receipt = self.burn(element, owner)?;
+        let cred = self.redeem(&receipt, owner, client, policy.upstream, now, Some(policy))?;
+        self.tickets.push(PaidTicket {
+            burn: receipt.entry_hash,
+            username: cred.username.clone(),
+            expires_at: cred.expires_at,
+        });
+        Ok((self, cred))
+    }
+
+    pub fn active_usernames(&self, now: u64) -> impl Iterator<Item = &str> {
+        self.tickets
+            .iter()
+            .filter(move |t| t.expires_at > now)
+            .map(|t| t.username.as_str())
+    }
+
+    pub fn paid_username(&self, element: ElementId, owner: PqAddress, now: u64) -> Option<&str> {
+        let entry =
+            self.ledger.entries().iter().find(|e| {
+                e.element_id == element && self.ledger.burn_owner(&e.hash) == Some(owner)
+            })?;
+        self.tickets
+            .iter()
+            .find(|t| t.burn == entry.hash && t.expires_at > now)
+            .map(|t| t.username.as_str())
+    }
+
+    fn redeem(
+        &mut self,
+        receipt: &BurnReceipt,
+        user: &HotWallet,
+        client_ip: std::net::IpAddr,
+        peer_ip: std::net::IpAddr,
+        now: u64,
+        fleet: Option<&FleetPolicy>,
+    ) -> Result<turn_dag_turn::TurnCredential, String> {
         if !self.ledger.verify_receipt(receipt) {
             return Err("invalid burn receipt".to_string());
         }
@@ -206,9 +279,18 @@ impl Node {
             ));
         }
         let user_label = hex(&user.address().0);
-        let cred = issue_relay_pass(
-            &self.ledger,
-            b"demo-secret".to_vec(),
+        let checker = LedgerBurnConfirmation(&self.ledger);
+        let issuer = match fleet {
+            Some(policy) => TurnIssuer::new(
+                policy.secret.to_vec(),
+                AllocationPolicy::default(),
+                &checker,
+            )
+            .for_dedicated_peer(policy.upstream),
+            None => TurnIssuer::new(b"demo-secret".to_vec(), demo_policy(), &checker),
+        };
+        let cred = solve_and_redeem(
+            issuer,
             receipt.entry_hash,
             &user_label,
             client_ip,
@@ -469,7 +551,18 @@ pub fn issue_relay_pass(
     now: u64,
 ) -> Result<turn_dag_turn::TurnCredential, turn_dag_turn::RedeemError> {
     let checker = LedgerBurnConfirmation(ledger);
-    let mut issuer = TurnIssuer::new(secret, demo_policy(), &checker);
+    let issuer = TurnIssuer::new(secret, demo_policy(), &checker);
+    solve_and_redeem(issuer, burn_hash, user, client_ip, peer_ip, now)
+}
+
+fn solve_and_redeem(
+    mut issuer: TurnIssuer<'_>,
+    burn_hash: [u8; 32],
+    user: &str,
+    client_ip: std::net::IpAddr,
+    peer_ip: std::net::IpAddr,
+    now: u64,
+) -> Result<turn_dag_turn::TurnCredential, turn_dag_turn::RedeemError> {
     let ch = issuer.handle_get_challenge(client_ip, now).body?;
     let challenge = turn_dag_turn::TurnPowChallenge {
         challenge_id: ch.challenge_id,
