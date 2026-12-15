@@ -1,49 +1,80 @@
 # turn-dag
 
-PoW pay-per-use TURN relay passes with post-quantum wallets. (The name is historical: the distributed DAG was replaced by per-node serial ledgers in 2026-11 - see TODO.md.)
+A TURN relay for small WebRTC DataChannel messages. One mined element
+buys one relay pass, valid for up to **120 seconds** at **16 KiB/s**.
+Elements are indivisible and transferable. Each node keeps a serial,
+hash-chained ledger and accepts only elements it originated.
 
-Small DataChannel relay only, not media. 1 indivisible mined element = 1 relay pass (a 120s credential; called "rendezvous" in the spec PDF - not grpc-dc's rendezvous endpoint), 16 kB/s. Elements cannot be subdivided, ownership can be transferred. Coins are bound to their originating node: that node's serial ledger is the single writer, so a double spend is rejected atomically at burn time; burns are origin-signed receipts anyone can verify.
+[Run a fleet node](deploy/README.md) · [Change history](CHANGELOG.md) · [Open work](TODO.md)
 
-## Spec
+## Try the demo
 
-- `docs/bond-contract-fraud-proof-spec.pdf` — Bond Contract and Fraud-Proof Spec, 16 pages
-  (historical: describes the superseded DAG/bond design; TODO.md records the reversal)
-  - Minting: inflationary PoW supply, Argon2id / RandomX, epoch-anchored difficulty retarget
-  - PQ wallets: ML-DSA-65 hot, SLH-DSA-128s cold
-  - All TCP via a user-space stack, e.g. smoltcp, no kernel TCP. UDP relay for DataChannel stays UDP.
+From the repository root, build the node and run the in-process demo.
 
-## Docker — all build/test/tool/run/ci in one file
-
-No host tooling beyond Docker. All concerns live in `Dockerfile`:
-
-```
-docker build -t turn-dag .
-docker run --rm turn-dag test
-docker run --rm turn-dag build
-docker run --rm -it turn-dag tool
-docker run --rm turn-dag run
-docker run --rm turn-dag ci
+```sh
+docker build --target run -t turn-dag:local .
+docker run --rm turn-dag:local demo
+docker run --rm turn-dag:local --help
 ```
 
-CI should only checkout, `docker build`, and `docker run`. Build, test, tool, run, and CI logic lives in `Dockerfile` + `scripts/`.
+The demo uses test wallets and a test issuer secret. Real fleet passes
+use per-node keys and a separate ledger. Follow the [onboarding and
+issuance guide](deploy/README.md#issue-a-paid-pass) before serving clients.
 
-Fleet (one node per host): see [deploy/README.md](deploy/README.md) — Compose + systemd unit, persisted event-log/checkpoint/descriptor/seed volumes, `onboard.sh` (seed/origin/bond), and pinned-image `rollout.sh`.
+## How a paid pass works
 
-## Status
+1. An operator runs `fleet mint` to mine an element for a local wallet.
+2. At the same node, `fleet issue` checks quota and commits the burn,
+   redemption and ticket before printing a short-lived TURN credential.
+3. The browser connects through TURN/TCP to the embedded gRPC endpoint.
+   The relay checks the credential against the committed ticket registry.
+4. If the issuance response is lost, `fleet show` retrieves the active
+   credential for that element. A second burn would cost another element.
 
-Implemented in Rust (workspace of 6 crates, no longer spec-only):
+The fleet CLI is custodial. The browser wallet demo exercises passkeys,
+signatures and proof of work separately. A public redemption service
+would need its own authenticated transport.
 
-- `turn-dag-element` / `turn-dag-wallet`: indivisible elements; all PQ is real — hot ML-DSA-65 (`ml-dsa`), cold SLH-DSA-SHA2-128s (`slh-dsa`, 32B/7856B), ML-KEM-768 seed backup (`ml-kem`, blob = KEM ct || masked seed || tag).
-- `turn-dag-snapshot` provides atomic file replacement and Unix writer locks for durable state.
-- `turn-dag-ledger`: per-node serial ledger - append-only hash-chained log, coins bound to the originating node, atomic double-spend rejection, origin-signed burn receipts. Origin-local rate bonds set per-wallet session quotas. Durable CBOR snapshots (`to_cbor`/`from_cbor`, `save_file`/`load_or_new`) replay the chain on restart, and the TURN issuer's ticket registry (`TurnIssuer::export_state`/`restore_state`) plus `Node::save_state` persist spent burns, live credentials, and pass expiries — see fleet `--state-file` in [deploy/README.md](deploy/README.md).
-- `turn-dag-minter`: Argon2id mint PoW, epoch-bound challenges, difficulty retarget.
-- `turn-dag-turn`: TURN issuer logic (120s credentials, quotas, SSRF denied-peer list), a smoltcp user-space stack on a virtual device, and a TURN wire server (`wire`: STUN framing + Allocate/Refresh/CreatePermission/ChannelBind/Send-Data, 120s cap, denied peers 403). No kernel TCP. Live servers: UDP relay (`serve-udp`) and `turns:` TLS 5349 (`serve-tls`, rustls over smoltcp TCP on a non-blocking TUN device).
-- `turn-dag-node`: CLI binary (`--help`, `init`, `status`, `mint`, `transfer`, `burn`, `relaypass`, `demo`, `stack`) wiring all crates in-process.
+## Browser wallet and gRPC demo
 
-Browser wallet (`web/`): passkey-derived PQ keys (WebAuthn register/auth + PRF → ML-DSA-65) with all proof-of-work solved in the browser and verified by the Rust CLI oracles. Run it with `node web/server.mjs`, then open http://localhost:8471 (WebAuthn requires the localhost origin).
+Install the browser dependencies and serve the pages locally with Node.js 22.
 
-Verify: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`, or `docker build -t turn-dag . && docker run --rm turn-dag test`.
+```sh
+npm ci --prefix tests/browser
+node web/server.mjs
+```
 
-## License
+Open [the wallet](http://localhost:8471/) or [the gRPC page](http://localhost:8471/grpc.html).
+For fleet selection, configure the [signed index](deploy/README.md#scheduled-signed-index)
+and supply the trusted index signer to the browser.
 
-Apache License 2.0, see LICENSE.
+## Verification
+
+| Check | Command |
+| --- | --- |
+| Formatting, Clippy, Rust tests and fleet script regressions | `docker build --target ci -t turn-dag:ci .` |
+| Rust tests with a local toolchain | `cargo test --locked --workspace` |
+| Two isolated nodes, paid allocation, restart and restore | `./deploy/rehearse-two-host.sh turn-dag:local` |
+| Sustained allocation test | [Load rehearsal](deploy/README.md#local-recovery-and-load-rehearsal) |
+
+The two-node rehearsal needs Linux, Docker Compose, TUN support, Python 3
+and Node.js 22. The [browser workflow](.github/workflows/browser-test.yml)
+runs Playwright against live TURN servers with host networking and TUN access.
+
+## Rust workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| [element](crates/turn-dag-element) | Element identifiers and ownership |
+| [wallet](crates/turn-dag-wallet) | ML-DSA-65 hot wallets, SLH-DSA cold wallets and ML-KEM seed backup |
+| [minter](crates/turn-dag-minter) | Argon2id challenges, verification and difficulty adjustment |
+| [ledger](crates/turn-dag-ledger) | Transfers, signed burn receipts, redemption tracking and rate bonds |
+| [snapshot](crates/turn-dag-snapshot) | Atomic writes and Unix writer locks |
+| [turn](crates/turn-dag-turn) | Credential issuance, quotas, UDP relay and user-space TCP/TLS |
+| [node](crates/turn-dag-node) | Operator CLI, fleet service, gRPC and signed Git event history |
+
+The project name comes from an earlier distributed design. The
+[original spec](docs/bond-contract-fraud-proof-spec.pdf) and
+[implementation notes](docs/implementation-history.md) document that history.
+
+Licensed under [Apache 2.0](LICENSE).

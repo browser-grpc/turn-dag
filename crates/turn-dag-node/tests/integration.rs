@@ -214,7 +214,10 @@ fn cli_help_and_demo_flows() {
         .arg("--help")
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&help.stdout).contains("burn-for-relay-pass"));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("burn-for-relay-pass"));
+    assert!(help.contains("fleet issue --element HEX32 --client-ip IP"));
+    assert!(help.contains("--fleet-state DIR"));
     let bad = std::process::Command::new(bin)
         .arg("nope")
         .output()

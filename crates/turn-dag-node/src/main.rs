@@ -12,7 +12,13 @@ turn-dag-node - ledger node + minter + TURN issuer (in-process, smoltcp virtual 
 USAGE:
   turn-dag-node [--help|help]
   turn-dag-node init
-  turn-dag-node fleet init|mint|status|issue|show|bond|verify [--element HEX32] [--client-ip IP] [--wallet-file PATH]
+  turn-dag-node fleet init|verify
+  turn-dag-node fleet mint|status [--wallet-file PATH]
+  turn-dag-node fleet issue --element HEX32 --client-ip IP [--wallet-file PATH]
+  turn-dag-node fleet show|bond --element HEX32 [--wallet-file PATH]
+  turn-dag-node beacon-show --file FILE
+  turn-dag-node index-sign --index FILE --seed-file FILE [--out FILE]
+  turn-dag-node index-verify --file FILE [--signer HEX20]
   turn-dag-node status [--state-file FILE] [--seed-byte N]
   turn-dag-node mint|transfer|burn|relaypass [--state-file FILE]  (persist ledger + ticket registry as CBOR)
   turn-dag-node demo
@@ -20,13 +26,13 @@ USAGE:
   turn-dag-node serve-udp [--addr 127.0.0.1:3478] [--relay-ip IP] [--user USER --pass PASS] [--rest-secret HEX --ticket ID] [--total-quota N]
   turn-dag-node serve-tls --cert CERT.pem --key KEY.pem [--tun turndag0] [--ip 10.99.0.1] [--port 5349] [--user USER --pass PASS]
   turn-dag-node serve-tcp [--tun turndag1] [--ip 10.99.1.1] [--port 3478] [--user USER --pass PASS] [--rest-secret HEX --ticket ID] [--allow-peer IP]
-  turn-dag-node serve-grpc [--total-quota N] [--configure-tun] [--tun turndag1] [--ip 10.99.1.1] [--host-ip 10.99.1.2] [--turn-port 3478] [--grpc-port 50051] [--descriptor-out FILE] [--event-log DIR] [--event-branch BRANCH] [--checkpoint-seed-file FILE] [--checkpoint-out FILE] [--user USER --pass PASS]
+  turn-dag-node serve-grpc [--fleet-state DIR | --user USER --pass PASS] [--state-file FILE] [--total-quota N] [--configure-tun] [--tun turndag1] [--ip 10.99.1.1] [--host-ip 10.99.1.2] [--turn-port 3478] [--grpc-port 50051] [--descriptor-out FILE] [--event-log DIR] [--event-branch BRANCH] [--checkpoint-seed-file FILE] [--checkpoint-out FILE] [--beacon-seed-file FILE] [--beacon-out FILE]
   turn-dag-node keygen [--out FILE] [--backup FILE]
   turn-dag-node backup --seed-file FILE [--out FILE]
   turn-dag-node recover --backup FILE [--seed-file FILE]
-Commands demonstrate node init/status, mint, transfer and the
-burn-for-relay-pass flow in-process on a virtual/smoltcp device or
-pure logic. No listener is opened.";
+Use fleet commands on an onboarded host for paid passes. The standalone
+burn-for-relay-pass demo uses test keys and separate state. The serve-*
+commands open listeners. See deploy/README.md for setup and recovery.";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

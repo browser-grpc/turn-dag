@@ -171,7 +171,7 @@ as a percentage of one core, and process RSS. It also restarts one
 node, restores a backup and checks that a damaged copy is rejected.
 The default CI run uses one allocation. The rehearsal quota is seven.
 
-## Real two-host run (the remaining manual drill)
+## Two-host drill
 
 `rehearse-two-host.sh` is a same-machine stand-in. On two real
 hosts: onboard each (`onboard.sh`, record each descriptor's
@@ -184,62 +184,56 @@ before paying. A pass belongs to one origin, so a failed dial after
 payment must not trigger a second redemption.
 This drill needs a second machine and has not been run here.
 
-## Operate
+## Monitor the node
 
-- Logs: `docker compose logs -f` (log rotation is capped in Compose).
-- Firewall: the rendezvous listener binds `0.0.0.0:<grpc-port>` on the
-  host network; allow browsers only the TURN/TCP port and restrict the
-  gRPC port to the TUN subnet at the host firewall.
-- Health: Compose checks both files against the container startup time. `systemctl
-  status turn-dag-node` reflects the Compose stack.
+Use `docker compose ps` for container health and `docker compose logs -f`
+for startup and persistence errors. The systemd unit tracks Compose
+startup. The health check requires both a descriptor and checkpoint
+newer than the container startup marker.
+
+The rendezvous listener binds `0.0.0.0:<grpc-port>` on the host network.
+Allow browser access to the TURN/TCP port and restrict the gRPC port to
+the TUN subnet at the host firewall.
 
 ## Multi-host control plane
 
-`deploy/control.sh` with `deploy/fleet.inventory` (copy
-`fleet.inventory.example`): `status` (per-host health + signer
-pin, read from the descriptor's bundled `checkpointSigner`),
-`pins` (live pins; `--write` syncs the inventory, backup kept, original left intact if any lookup fails),
-`index [OUT]` (aggregate descriptors + *verified* signed load
-beacons into `fleet-index.json` for browser selection), and
-staged `rollout IMAGE[@digest]` — host-by-host, health-gated,
-stops at the first failure (`status` also flags BEACON MISMATCH
-when a live beacon is not signed by the descriptor-pinned key).
-A recorded checkpoint pin must match the live descriptor before and
-after each rollout. A mismatch fails status and quarantines the node
-in the index. A dash means the host is unpinned. Check the live signer
-out of band before using `pins --write` to accept a key rotation.
+Copy [fleet.inventory.example](fleet.inventory.example) to
+`deploy/fleet.inventory`. Run these commands from `deploy/` on the
+control host.
 
-Images are published to GHCR by the `publish-image` workflow:
-native per-arch runners push by digest and a merge job emits
-one multi-arch manifest list with the digest printed for
-pinning. Serve the index (`fleet-index.json` + signed `.cbor`)
-to wallets with `web/server.mjs` (`TURNDAG_INDEX_DIR`); the
-browser verifies the envelope, shows index age, and dials via
-the index by default (`__grpcEchoAuto`), including
-issuance with `__grpcIssueAndEchoViaIndex`. The redeem callback can
-signal a definite refusal with `UserQuotaExceeded`, `TotalQuotaExceeded`,
-or `BpsCapacityExceeded` as its error code or message. For other refusals
-set `error.safeToRetry = true` only when no pass was consumed. Ambiguous
-failures and errors after issuance stop the attempt.
+| Command | Effect |
+| --- | --- |
+| `./control.sh status` | Report host health, check checkpoint pins and warn on beacon signer mismatches. |
+| `./control.sh pins` | Show the live checkpoint signers. |
+| `./control.sh pins --write` | Back up the inventory and update pins only if every lookup succeeds. |
+| `./control.sh index OUT` | Collect descriptors, TURN URLs and verified beacons. Sign when both signing settings are present. |
+| `./control.sh rollout IMAGE` | Update one host at a time, checking identity before and after each update. Stop on the first failure. |
 
-A signed load beacon
-(`state/descriptor/beacon.cbor`, written every 5 s by
-`serve-grpc --beacon-out`) attests the live allocation count
-under the beacon signer key. Check it with
-`turn-dag-node beacon-show --file …`. `web/node-index.js`
-`selectNode()` picks the least-loaded fresh, verified,
-non-full node; the caller still probes before burning.
-`deploy/rehearse-two-host.sh` rehearses two independent nodes
-locally in isolated network namespaces. CI checks TURN reachability,
-signer continuity after an abrupt restart, beacon quotas and index selection.
+A dash in the inventory means the host is unpinned. Verify each signer
+out of band before using `pins --write` to trust it. A mismatch fails
+status and rollout and quarantines the node in the index. Use the
+multi-architecture digest from the
+[image workflow](../.github/workflows/publish-image.yml) for a pinned rollout.
 
-## Production follow-ups
+## Browser selection and retries
 
-- Nothing structural remains from the Tier-1 list. Known limits:
-  browser clients cannot present session-chain links (the
-  browser ICE stack owns Refresh and cannot add attributes), so
-  chain enforcement applies to ticketed native sessions while
-  browser sessions rely on 120 s expiry + restartIce re-allocation;
-  checkpoint history keeps the newest 100 heads by default
-  (`--checkpoint-history-max`), and the two-host rehearsal is a
-  same-machine stand-in, not a cross-machine run.
+Set `TURNDAG_INDEX_DIR` for `web/server.mjs` to the directory containing
+`fleet-index.json` and `fleet-index.json.cbor`. Pass the trusted signer
+to `__grpcEchoAuto` when dialing with existing credentials. For paid
+issuance, verify the signed index against the trusted signer before
+passing it to `__grpcIssueAndEchoViaIndex`.
+
+The node writes a signed beacon every five seconds. The browser skips
+stale, full, quarantined or unverified nodes and ranks the remaining
+nodes by load. A beacon does not reserve capacity.
+
+The redemption callback can report a definite refusal using
+`UserQuotaExceeded`, `TotalQuotaExceeded` or `BpsCapacityExceeded` as
+the error code or message. Set `error.safeToRetry = true` for other
+refusals only when the issuer confirms no pass was consumed. If the
+outcome is uncertain, use `fleet show` at the original node.
+
+Browser ICE implementations control Refresh messages and cannot attach
+custom session-chain links. Plan for a new paid pass at expiry. The
+node retains the newest 100 checkpoint heads by default. Set
+`--checkpoint-history-max` to change retention.
